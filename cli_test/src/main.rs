@@ -15,9 +15,8 @@ use cli_test::protocol::{
     format_reg_domain_response, format_scan_results, format_status_response,
     format_version_response, get_ps_request_payload, get_reg_domain_request_payload,
     hci_command_complete, hci_command_packet, iface_status_request_payload,
-    interfaces_request_payload, is_wifi_data_frame, scan_request_payload,
-    set_ps_request_payload, set_reg_domain_request_payload,
-    version_request_payload,
+    interfaces_request_payload, is_wifi_data_frame, scan_request_payload, set_ps_request_payload,
+    set_reg_domain_request_payload, version_request_payload,
 };
 
 /// How long to wait for a normal request/response round trip.
@@ -381,7 +380,6 @@ fn parse_hex(value: &str) -> Result<Vec<u8>, String> {
     }
     Ok(out)
 }
-
 
 /// Sends an HCI command and waits for its Command Complete event.
 fn hci_request(

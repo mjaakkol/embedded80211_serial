@@ -911,7 +911,6 @@ pub fn ap_disable_request_payload(iface_index: u32) -> Vec<u8> {
     request.encode_to_vec()
 }
 
-
 /// Decodes a device->host frame as a WifiMgmtNotification carrying an
 /// ApEnableResultEvent. Returns `(is_enable, status)`; `status` is 0 on
 /// success and a negative errno-style code on failure.
@@ -1357,7 +1356,6 @@ pub fn is_wifi_data_frame(frame: &Frame) -> bool {
     frame.traffic_type == SerialType::WifiData && !frame.payload.is_empty()
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1540,7 +1538,6 @@ mod tests {
             other => panic!("unexpected payload: {other:?}"),
         }
     }
-
 
     #[test]
     fn decode_ap_result_notification_parses_enable_and_disable() {
