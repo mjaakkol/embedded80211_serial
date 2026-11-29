@@ -16,7 +16,7 @@ use cli_test::protocol::{
     format_version_response, get_ps_request_payload, get_reg_domain_request_payload,
     hci_command_complete, hci_command_packet, iface_status_request_payload,
     interfaces_request_payload, is_wifi_data_frame, scan_request_payload,
-    send_raw_frame_request_payload, set_ps_request_payload, set_reg_domain_request_payload,
+    set_ps_request_payload, set_reg_domain_request_payload,
     version_request_payload,
 };
 
@@ -104,15 +104,6 @@ enum Commands {
         #[command(subcommand)]
         command: ApCmd,
     },
-    /// Transmit a raw 802.11 frame (data connectivity testing, no TCP/IP)
-    RawTx {
-        #[arg(short = 'i', long, default_value_t = 0)]
-        iface_index: u32,
-
-        /// Binary file containing the raw 802.11 frame; use `-` for stdin.
-        #[arg(short, long, default_value = "-")]
-        file: String,
-    },
     /// Bluetooth HCI test commands (raw HCI over the common link protocol)
     Hci {
         #[command(subcommand)]
@@ -124,9 +115,9 @@ enum Commands {
         #[arg(short, long, default_value_t = 0)]
         iface_index: u32,
     },
-    /// Broadcast-echo test: send an Ethernet II broadcast frame via the Wi-Fi
-    /// data path, the AP re-broadcasts it, and the device captures it back via
-    /// the raw-RX sniffer. Validates the full host-to-controller data path.
+    /// Wi-Fi data path validation: send an Ethernet II unicast frame to the AP
+    /// BSSID via the Wi-Fi data path and validate the RX path by waiting for a
+    /// frame forwarded back by the device's nrf_wifi_if_rx_frm_hook.
     BroadcastEcho {
         #[arg(short = 'i', long, default_value_t = 0)]
         iface_index: u32,
@@ -384,17 +375,6 @@ fn parse_hex(value: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Reads a raw 802.11 frame from `path`, or from stdin when `path` is `-`.
-fn read_raw_frame_file(path: &str) -> Result<Vec<u8>, String> {
-    if path == "-" {
-        let mut buf = Vec::new();
-        std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf)
-            .map_err(|e| format!("failed to read stdin: {e}"))?;
-        Ok(buf)
-    } else {
-        std::fs::read(path).map_err(|e| format!("failed to read {path}: {e}"))
-    }
-}
 
 /// Sends an HCI command and waits for its Command Complete event.
 fn hci_request(
@@ -500,7 +480,6 @@ fn main() {
             | Commands::PowerSave { .. }
             | Commands::IfaceStatus { .. }
             | Commands::Ap { .. }
-            | Commands::RawTx { .. }
             | Commands::Hci { .. }
             | Commands::Coexist { .. }
             | Commands::BroadcastEcho { .. } => unreachable!("filtered by the guard above"),
@@ -831,32 +810,6 @@ fn main() {
                 );
             }
         },
-        Commands::RawTx { iface_index, file } => {
-            let frame_bytes = match read_raw_frame_file(&file) {
-                Ok(bytes) => bytes,
-                Err(e) => die(&e),
-            };
-            if frame_bytes.len() < 24 || frame_bytes.len() > 2346 {
-                die(&format!(
-                    "raw frame must be 24..=2346 bytes, got {}",
-                    frame_bytes.len()
-                ));
-            }
-            let payload = send_raw_frame_request_payload(iface_index, &frame_bytes);
-            let frame = match session.request(
-                SerialType::WifiMgmt,
-                &payload,
-                deadline,
-                &is_wifi_mgmt_response,
-            ) {
-                Ok(frame) => frame,
-                Err(e) => die(&e),
-            };
-            match format_status_response(&frame) {
-                Ok(message) => println!("{message}"),
-                Err(message) => die(&message),
-            }
-        }
         Commands::Hci { command: cmd } => match cmd {
             HciCmd::Reset => {
                 let cc = hci_request(&mut session, deadline, HCI_OP_RESET, &[]);

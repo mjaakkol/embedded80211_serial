@@ -380,10 +380,6 @@ static void wifi_mgmt_notify(const uint8_t *payload, size_t len, void *user)
 			iface, &sta, sizeof(sta));
 		break;
 	}
-	case embedded_wifi_mgmt_WifiEvent_raw_frame_rx_event_tag:
-		LOG_DBG("Raw frame RX: %u bytes",
-			(unsigned int)notif.event.event_data.raw_frame_rx_event.frame.size);
-		break;
 	default:
 		break;
 	}

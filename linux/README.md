@@ -60,9 +60,6 @@ reference host implementation and the pairing target for this driver.
   returns `-ENOTSUP` for AP enable on this board → out of MVP (R4).
 - **BLE**: SoftDevice Controller on the network core; raw HCI (H4) is exposed
   over the link. No classic Bluetooth.
-- **Raw-frame test path** (`wifi_data.c`): raw TX via `NRF_WIFI_MAGIC_NUM_RAWTX`
-  (24..2346 B, FCS appended in firmware) and raw/monitor RX — used for data
-  loopback tests, not a product feature.
 
 **Upstream status** (verified 2026-11-09): `drivers/net/wireless/nordic` does
 not exist in torvalds/linux master — there is no in-tree nRF700 driver to base
@@ -72,7 +69,7 @@ this on.
 
 `WIFI_MGMT` frames carry `WifiMgmtRequest` / `WifiMgmtResponse` /
 `WifiMgmtNotification` (`protos/wifi.proto`). The device proxy
-(`embedded80211/zephyr/device/wifi_mgmt_proxy.c`) dispatches 15 RequestTypes:
+(`embedded80211/zephyr/device/wifi_mgmt_proxy.c`) dispatches 12 RequestTypes:
 
 | ID | Request | Response payload |
 |----|---------|------------------|
@@ -88,14 +85,11 @@ this on.
 | 10 | `GET_REG_DOMAIN` | `WifiRegDomain{country, force, channel_info[]}` |
 | 11 | `GET_IFACE_STATUS` | `WifiInterfaceStatus` |
 | 12 | `GET_PROTOCOL_VERSION` | `[major, minor]` |
-| 13 | `SEND_RAW_FRAME` — raw 802.11 bytes | `WifiStatusResponse` |
-| 14 | `ENABLE_RAW_RX` — channel | monitor-mode status |
-| 15 | `DISABLE_RAW_RX` | `WifiStatusResponse` |
 
 **Events** (`WifiEvent` oneof, device→host, `WIFI_MGMT`): `scan_done`
 (status + batched `all_results[]`), `connect_result`, `disconnect_result`
 (`initiated_by_user`, `reason_code`), `interface_status`, `ap_enable_result`,
-`ap_disable_result`, `ap_sta_connected`, `ap_sta_disconnected`, `raw_frame_rx`.
+`ap_disable_result`, `ap_sta_connected`, `ap_sta_disconnected`.
 
 **Correlation**: the response's `request_id` is the RequestType — one
 outstanding request per type. The driver must serialize per type, the same
@@ -125,7 +119,6 @@ The mac80211 column is empty by design (full-MAC, D1):
 | `SET_REG_DOMAIN`(9) / `GET_REG_DOMAIN`(10) `WifiRegDomain` | regulatory domain | driver maps `passive_only`/`dfs` per channel into `cfg80211` channel flags (D12); country from device |
 | `GET_IFACE_STATUS`(11) + `interface_status_event` | link info / signal poll, debugfs | rssi, channel, bitrates, mcs, state |
 | `AP_ENABLE`(4) / `AP_DISABLE`(5) + AP result/sta events | `.start_ap` / `.stop_ap` / `.change_virtual_intf` | **out of MVP** (firmware `-ENOTSUP`, R4) |
-| `SEND_RAW_FRAME`(13) / `ENABLE_RAW_RX`(14) / `DISABLE_RAW_RX`(15) + `raw_frame_rx_event` | `.mgmt_tx` / `.remain_on_channel` (emulation only) | test path in MVP; ROC emulation candidate later |
 | `WIFI_DATA` frame (Ethernet L2, ≤4096 B) | netdev `hard_start_xmit` / `netif_rx` | data TX/RX, §3.4 |
 | `HCI` (H4) | Bluetooth core HCI | §3.5 |
 | `VSERIAL` | console tty | §3.6 |
@@ -172,7 +165,7 @@ placed on the wire):
 | AP mode | proto complete; firmware `-ENOTSUP` | `.start_ap` | no (R4) |
 | Enterprise/EAP | proto fields only | `.connect` (EAP) | no (R5) |
 | Management RX (assoc resp, deauth) | none — synthesized | `mgmt_rx` path | emulated (D10, R1) |
-| Remain-on-channel | none (raw-RX emulation candidate) | `.remain_on_channel` | no |
+| Remain-on-channel | none | `.remain_on_channel` | no |
 | TX power set/get | none | `.set_tx_power` | no |
 | Station stats | none | `.get_station` | no |
 | TWT | `twt_capable` field only | `.set_twt` | no |
@@ -219,8 +212,8 @@ assignments:
 
 The firmware contains a complete WLAN stack, so **mac80211 is not used**.
 mac80211 would duplicate in the kernel what the radio core already does, and
-the device exposes Ethernet (plus a raw-frame test path), not an 802.11 frame
-interface. The driver is a cfg80211 full-MAC driver with its own Ethernet
+the device exposes Ethernet, not an 802.11 frame interface. The driver is a
+cfg80211 full-MAC driver with its own Ethernet
 netdev — the same class as `ipw2200` (full-MAC, firmware auth) and `brcmfmac`
 (full-MAC SDIO/USB, management frames from firmware).
 

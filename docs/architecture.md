@@ -255,7 +255,7 @@ See [decisions/](decisions/) for the ADR.
 - **Wi-Fi management**: Zephyr Wi-Fi management messages in protobuf. The
   device proxy dispatches the `WifiMgmtRequest` types (connect, disconnect,
   scan, AP enable/disable, PS config, regulatory domain, interface status,
-  versions, raw frame TX/RX); asynchronous results arrive as
+  versions); asynchronous results arrive as
   `WifiMgmtNotification` events. The response `request_id` is the
   RequestType — one outstanding request per type, serialized on the host.
 - **Wi-Fi data**: Ethernet II frames directly after the common header, both
@@ -295,7 +295,7 @@ capability matrix, risks, and the Phase 3–17 roadmap are in
 ### 7.3 Rust CLI harness
 
 `cli_test/` drives the protocol from userspace over a serial port for manual
-validation (scan, connect, AP, raw frame TX, regulatory domain, power save,
+validation (scan, connect, AP, regulatory domain, power save,
 HCI commands) and runs hardware integration tests.
 
 ## 8. Non-negotiable constraints
