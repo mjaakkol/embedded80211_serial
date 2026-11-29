@@ -122,6 +122,13 @@ enum Commands {
         #[arg(short = 'i', long, default_value_t = 0)]
         iface_index: u32,
     },
+    /// Raw USB CDC-ACM echo test: send a 4-byte BE length header + payload,
+    /// expect the same data echoed back. No link protocol handshake.
+    SerialTest {
+        /// Payload length in bytes
+        #[arg(short, long)]
+        length: u32,
+    },
 }
 
 #[derive(Subcommand)]
@@ -446,6 +453,100 @@ fn verify_ethernet_rx(echoed: &[u8]) -> bool {
     );
     true
 }
+/// Write all bytes to the serial port, retrying on partial writes.
+fn write_all(port: &mut dyn serialport::SerialPort, buf: &[u8]) -> Result<(), String> {
+    let mut written = 0;
+    while written < buf.len() {
+        let n = port.write(&buf[written..]).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("write returned 0".into());
+        }
+        written += n;
+    }
+    Ok(())
+}
+
+/// Read exactly `buf.len()` bytes from the serial port.
+fn read_exact(port: &mut dyn serialport::SerialPort, buf: &mut [u8]) -> Result<(), String> {
+    let mut total = 0;
+    while total < buf.len() {
+        let n = port.read(&mut buf[total..]).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("read timeout".into());
+        }
+        total += n;
+    }
+    Ok(())
+}
+
+/// Raw CDC-ACM echo test: send 4-byte BE length + payload, expect same data back.
+fn run_serial_test(port: &mut dyn serialport::SerialPort, length: u32) {
+    let len = length as usize;
+
+    // Generate payload: 0, 1, 2, ..., 255, 0, 1, ...
+    let payload: Vec<u8> = (0..len).map(|i| (i % 256) as u8).collect();
+
+    // Build frame: 4-byte BE length + payload
+    let mut frame = Vec::with_capacity(4 + len);
+    frame.extend_from_slice(&(len as u32).to_be_bytes());
+    frame.extend_from_slice(&payload);
+
+    eprintln!("Sending {} bytes (+ 4-byte header)", len);
+    if let Err(e) = write_all(port, &frame) {
+        die(&format!("failed to send: {e}"));
+    }
+    eprintln!("Sent {} bytes", frame.len());
+
+    // Read 4-byte BE length
+    let mut len_buf = [0u8; 4];
+    if let Err(e) = read_exact(port, &mut len_buf) {
+        die(&format!("failed to read response length: {e}"));
+    }
+    let resp_len = u32::from_be_bytes(len_buf) as usize;
+
+    if resp_len == 5 {
+        let mut err_buf = [0u8; 5];
+        if let Err(e) = read_exact(port, &mut err_buf) {
+            die(&format!("failed to read error payload: {e}"));
+        }
+        if &err_buf == b"ERROR" {
+            eprintln!("FAIL: device returned ERROR (receive timeout)");
+        } else {
+            eprintln!(
+                "FAIL: device returned unexpected 5-byte response: {:?}",
+                String::from_utf8_lossy(&err_buf)
+            );
+        }
+        std::process::exit(1);
+    }
+
+    if resp_len != len {
+        eprintln!("FAIL: length mismatch: sent {}, received {}", len, resp_len);
+        std::process::exit(1);
+    }
+
+    // Read payload
+    let mut resp_payload = vec![0u8; resp_len];
+    if let Err(e) = read_exact(port, &mut resp_payload) {
+        die(&format!("failed to read response payload: {e}"));
+    }
+
+    if resp_payload == payload {
+        eprintln!("PASS: {} byte echo verified", len);
+        std::process::exit(0);
+    } else {
+        let idx = resp_payload
+            .iter()
+            .zip(payload.iter())
+            .position(|(a, b)| a != b)
+            .unwrap_or(len);
+        eprintln!(
+            "FAIL: payload mismatch at byte {} (sent 0x{:02X}, got 0x{:02X})",
+            idx, payload[idx], resp_payload[idx]
+        );
+        std::process::exit(1);
+    }
+}
 
 fn main() {
     let cli = Cli::parse();
@@ -482,8 +583,19 @@ fn main() {
             | Commands::Ap { .. }
             | Commands::Hci { .. }
             | Commands::Coexist { .. }
-            | Commands::BroadcastEcho { .. } => unreachable!("filtered by the guard above"),
+            | Commands::BroadcastEcho { .. }
+            | Commands::SerialTest { .. } => unreachable!("filtered by the guard above"),
         }
+        return;
+    }
+
+    // SerialTest: raw I/O, no link protocol handshake.
+    if let Commands::SerialTest { length } = cli.command {
+        let mut port = match init_serial_port(&cli.port, cli.baud_rate) {
+            Ok(port) => port,
+            Err(e) => die(&format!("failed to open serial port: {e}")),
+        };
+        run_serial_test(&mut *port, length);
         return;
     }
 
@@ -986,6 +1098,6 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        Commands::Test { .. } | Commands::List => unreachable!(),
+        Commands::Test { .. } | Commands::List | Commands::SerialTest { .. } => unreachable!(),
     }
 }
