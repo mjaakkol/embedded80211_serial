@@ -11,6 +11,26 @@
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(embedded80211_serial, CONFIG_LOG_DEFAULT_LEVEL);
 
+
+/* Override the weak fatal error handler to dump the offending thread. */
+void k_sys_fatal_error_handler(unsigned int reason, const struct arch_esf *esf)
+{
+	ARG_UNUSED(reason);
+	ARG_UNUSED(esf);
+
+	struct k_thread *thr = k_current_get();
+	const char *name = k_thread_name_get(thr);
+	size_t stack_used = 0;
+	k_thread_stack_space_get(thr, &stack_used);
+
+	printk("\n*** FATAL reason=%u thread=%s stack=%u\n",
+	       reason, name ? name : "(unknown)", stack_used);
+
+	while (1) {
+		/* Halt */
+	}
+}
+
 #include <zephyr/kernel.h>
 #include <stdio.h>
 #include <stdlib.h>

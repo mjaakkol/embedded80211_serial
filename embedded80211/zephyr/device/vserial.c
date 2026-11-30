@@ -33,6 +33,11 @@ struct vserial_data {
 
     /* TX buffer for data going to protocol stack */
     uint8_t tx_buf[VSERIAL_TX_BUF_SIZE];
+    /* Cumulative committed offset into tx_buf for the in-flight frame.
+     * acquire_buffer() returns tx_buf + tx_offset so that multi-chunk
+     * reads append rather than overwrite. Reset by message_complete().
+     */
+    size_t tx_offset;
 
     /* Callback for interrupt-driven operation */
     uart_irq_callback_user_data_t callback;
@@ -115,17 +120,18 @@ DEVICE_DT_DEFINE(DT_NODELABEL(vserial),
 
 bool vserial_acquire_buffer(uint8_t **data, size_t len)
 {
-    if (len > VSERIAL_TX_BUF_SIZE) {
-        LOG_WRN("vserial: TX frame too large (%zu), dropping", len);
+    if (vserial_inst.tx_offset + len > VSERIAL_TX_BUF_SIZE) {
+        LOG_WRN("vserial: TX frame too large (offset %zu + %zu > %d), dropping",
+                vserial_inst.tx_offset, len, VSERIAL_TX_BUF_SIZE);
         return false;
     }
-    *data = vserial_inst.tx_buf;
+    *data = vserial_inst.tx_buf + vserial_inst.tx_offset;
     return true;
 }
 
 void vserial_commit_data(size_t len)
 {
-    /* Buffer already filled, no action needed */
+    vserial_inst.tx_offset += len;
 }
 
 void vserial_message_complete(size_t len)
@@ -136,6 +142,7 @@ void vserial_message_complete(size_t len)
      */
     if (len > VSERIAL_RX_BUF_SIZE) {
         LOG_WRN("vserial: RX message too large (%zu), dropping", len);
+        vserial_inst.tx_offset = 0;
         return;
     }
 
@@ -145,6 +152,9 @@ void vserial_message_complete(size_t len)
     if (written < len) {
         LOG_WRN("vserial: RX ring buffer overflow (wanted %zu, wrote %u)", len, written);
     }
+
+    /* Reset offset for the next frame */
+    vserial_inst.tx_offset = 0;
 
     /* Trigger callback if registered */
     if (vserial_inst.callback) {

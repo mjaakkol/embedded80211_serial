@@ -15,5 +15,5 @@ project(usb_acm_test)
 
 target_sources(app PRIVATE
 	src/main.c
-	src/usbd_init.c
+	${CMAKE_CURRENT_SOURCE_DIR}/../embedded80211/zephyr/device/serial/usbd_init.c
 )
