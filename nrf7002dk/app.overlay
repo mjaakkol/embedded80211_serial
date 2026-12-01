@@ -24,6 +24,8 @@
     cdc_serial_uart: cdc_acm_uart1 {
         compatible = "zephyr,cdc-acm-uart";
         label = "CDC_ACM_0";
+        tx-fifo-size = <4096>;
+        rx-fifo-size = <4096>;
     };
 };
 /* Forward the nRF7002 Wi-Fi PTA (coexistence) pins to the network core.
