@@ -78,15 +78,10 @@ static int usbd_stack_init(void)
 		return err;
 	}
 
-	/*
-	 * Register the first zephyr,cdc-acm-uart instance ("cdc_acm_0").
-	 * That is the cdc_serial_uart node in the board app overlay, which
-	 * serial_usb.c registers as the multiplexer's USB backend.
-	 */
-	err = usbd_register_class(&embedded80211_usbd, "cdc_acm_0",
-				  USBD_SPEED_FS, 1);
+	/* Register all enabled classes (binds cdc_acm_uart0 automatically) */
+	err = usbd_register_all_classes(&embedded80211_usbd, USBD_SPEED_FS, 1, NULL);
 	if (err) {
-		LOG_ERR("Failed to register CDC ACM class (%d)", err);
+		LOG_ERR("Failed to register USB classes (%d)", err);
 		return err;
 	}
 

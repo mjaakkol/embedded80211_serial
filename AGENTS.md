@@ -29,6 +29,9 @@ documentation when externally visible behavior changes.
   ADRs are a permanent record — supersede, do not rewrite history.
 - Keep `docs/architecture.md` in sync when externally visible architecture
   changes, in addition to the nearest README or protocol documentation.
+- Board froze, USB gone, or boot panic on the nRF7002 DK? See
+  `docs/troubleshooting/nrf5340-board-recovery.md` (APPROTECT-lock diagnosis +
+  per-core ERASEALL recovery). Do not keep re-flashing a locked board.
 
 ## Product architecture
 

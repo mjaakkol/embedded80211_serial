@@ -42,6 +42,7 @@ void k_sys_fatal_error_handler(unsigned int reason, const struct arch_esf *esf)
 #include <zephyr/net/wifi_mgmt.h>
 #include <zephyr/net/net_event.h>
 #include <zephyr/drivers/gpio.h>
+#include <zephyr/drivers/watchdog.h>
 
 #ifdef CONFIG_WIFI_READY_LIB
 #include <net/wifi_ready.h>
@@ -93,6 +94,13 @@ static struct {
 		uint8_t all;
 	};
 } context;
+/* Watchdog: service the HW WDT every 2 min in case MCUBoot or bootrom
+ * left it running. Timeout is 3 min to allow margin.
+ */
+#define WDT_TIMEOUT_MS       (3 * 60 * 1000)  /* 3 minutes */
+#define WDT_FEED_INTERVAL_MS (2 * 60 * 1000)  /* 2 minutes */
+static int wdt_channel;
+static const struct device *wdt_dev;
 
 void toggle_led(void)
 {
@@ -313,7 +321,14 @@ int start_app(void)
 		 * here — a boot-time connect would race the host's
 		 * requests and can leave the driver stuck in SCANNING. */
 		LOG_INF("Wi-Fi ready — proxy mode (host-driven over serial)");
-		k_sleep(K_FOREVER);
+
+		/* Service the watchdog periodically to prevent HW WDT reset
+		 * if MCUBoot or bootrom left it running. */
+		while (1) {
+			k_sleep(K_MSEC(WDT_FEED_INTERVAL_MS));
+			wdt_feed(wdt_dev, wdt_channel);
+			LOG_DBG("WDT fed");
+		}
 	}
 
 	return 0;
@@ -383,12 +398,50 @@ static int register_wifi_ready(void)
 	return ret;
 }
 #endif /* CONFIG_WIFI_READY_LIB */
+/* Probe: verify system workqueue is not starved */
+static struct k_work_delayable sys_wq_probe_work;
+static void sys_wq_probe_fn(struct k_work *work)
+{
+	ARG_UNUSED(work);
+	LOG_INF("sys_wq_probe: system workqueue alive");
+	k_work_reschedule(&sys_wq_probe_work, K_MSEC(5000));
+}
 
 int main(void)
 {
 	int ret = 0;
 
+
 	LOG_INF("Starting %s with CPU frequency: %d MHz", CONFIG_BOARD, SystemCoreClock/MHZ(1));
+	k_work_init_delayable(&sys_wq_probe_work, sys_wq_probe_fn);
+	k_work_reschedule(&sys_wq_probe_work, K_MSEC(3000));
+
+	/* Install watchdog client to service the HW WDT. If the WDT was
+	 * started by MCUBoot or bootrom, this prevents a reset. If the WDT
+	 * is not running, wdt_setup() starts it with our timeout. */
+	wdt_dev = DEVICE_DT_GET(DT_NODELABEL(wdt));
+	if (device_is_ready(wdt_dev)) {
+		struct wdt_timeout_cfg wdt_cfg = {
+			.window = { .max = WDT_TIMEOUT_MS },
+			.callback = NULL,
+			.flags = WDT_FLAG_RESET_SOC,
+		};
+		ret = wdt_install_timeout(wdt_dev, &wdt_cfg);
+		if (ret < 0) {
+			LOG_WRN("WDT install_timeout failed: %d", ret);
+		} else {
+			wdt_channel = ret;
+			ret = wdt_setup(wdt_dev, 0);
+			if (ret) {
+				LOG_WRN("WDT setup failed: %d", ret);
+			} else {
+				LOG_INF("WDT started (timeout %d ms, channel %d)",
+					WDT_TIMEOUT_MS, wdt_channel);
+			}
+		}
+	} else {
+		LOG_WRN("WDT device not ready");
+	}
 
 	net_mgmt_callback_init();
 
