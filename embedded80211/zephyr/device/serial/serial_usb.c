@@ -20,23 +20,22 @@ static struct serial_config config_serial = {
 static uint8_t rx_buffer[CONFIG_UART_RX_BUFFER_SIZE];
 
 /*
- * Deferred UART init: initialize_uart() calls uart_irq_rx_enable() which
- * arms the CDC ACM bulk OUT endpoint.  If this happens before the host
- * completes USB enumeration (SET_CONFIGURATION), the control-transfer
- * data phase is disrupted and enumeration fails.  Delay the RX-interrupt
- * enable until a few seconds after boot, by which time enumeration is
- * done (or no host is attached, in which case the arming is harmless).
+ * The serial RX thread polls via uart_poll_in() (see serial.c), which
+ * works from any thread context and does not require
+ * uart_irq_rx_enable().  The CDC-ACM bulk OUT endpoint is armed by the
+ * USB stack during enumeration.
+ *
+ * initialize_uart() creates the RX thread and registers the UART IRQ
+ * callback.  Calling it during SYS_INIT (before USB enumeration)
+ * disrupts the control-transfer data phase.  It must be called after
+ * enumeration completes, which is why serial_usb_deferred_init() is
+ * called from main() after a 3 s delay.
  */
-#define USB_SERIAL_INIT_DELAY_MS 3000
-
-static void deferred_uart_init(struct k_work *work)
+void serial_usb_deferred_init(void)
 {
-    ARG_UNUSED(work);
-    initialize_uart(&config_serial);
-    LOG_INF("USB CDC ACM RX interrupts enabled (deferred)");
+    initialize_uart(&config_serial, false);
+    LOG_INF("USB CDC ACM serial RX thread started (polling mode)");
 }
-
-static K_WORK_DELAYABLE_DEFINE(deferred_uart_work, deferred_uart_init);
 
 static int init_serial_usb(void)
 {
@@ -46,8 +45,7 @@ static int init_serial_usb(void)
     }
 
     usb_connected = true;
-    LOG_INF("USB CDC ACM backend registered (RX init deferred %d ms)",
-            USB_SERIAL_INIT_DELAY_MS);
+    LOG_INF("USB CDC ACM backend registered (deferred init pending)");
 
     ring_buf_init(&config_serial.rx_ringbuf, sizeof(rx_buffer), rx_buffer);
 
@@ -55,7 +53,6 @@ static int init_serial_usb(void)
                                         cdc_acm_dev,
                                         &config_serial);
 
-    k_work_schedule(&deferred_uart_work, K_MSEC(USB_SERIAL_INIT_DELAY_MS));
     return 0;
 }
 

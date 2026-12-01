@@ -95,11 +95,16 @@ struct serial_config {
      */
     bool crc_enabled;
     struct ring_buf rx_ringbuf;
+    /* Per-backend RX thread storage (replaces former static globals so
+     * multiple backends can each run their own polling thread). */
+    k_thread_stack_t rx_thread_stack[3072 / sizeof(k_thread_stack_t)];
+    struct k_thread rx_thread;
 };
 
 
 
-void initialize_uart(struct serial_config *config);
+void initialize_uart(struct serial_config *config, bool enable_rx);
+void serial_usb_deferred_init(void);
 int serial_data_tx(const struct device *dev, const uint8_t *data, size_t len);
 
 int serial_send_frame(struct serial_config *config,

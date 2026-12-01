@@ -28,7 +28,7 @@ int  init_uart(void)
 
     ring_buf_init(&config_serial_uart.rx_ringbuf, sizeof(rx_buffer), rx_buffer);
 
-    initialize_uart(&config_serial_uart);
+    initialize_uart(&config_serial_uart, true);
 
     (void)serial_mux_register_interface(SERIAL_MUX_IFACE_UART,
                                         uart_dev,

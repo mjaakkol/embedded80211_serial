@@ -17,9 +17,6 @@ K_MUTEX_DEFINE(serial_tx_mutex);
  * on the CDC ACM RX ring. The UART callback only signals this thread. */
 K_SEM_DEFINE(serial_rx_sem, 0, 1);
 
-#define SERIAL_RX_STACK_SIZE 3072
-static K_THREAD_STACK_DEFINE(serial_rx_stack, SERIAL_RX_STACK_SIZE);
-static struct k_thread serial_rx_thread;
 
 /* Bounded wait for TX FIFO space. A healthy host drains the CDC ACM ring at
  * ~128 KB/s (128 B per USB bulk transfer, 1 ms work schedule), so a full
@@ -52,6 +49,20 @@ static struct k_thread serial_rx_thread;
  * @return 0 on success, -ENOSPC if the FIFO stayed full for
  *         SERIAL_TX_TIMEOUT_MS, or a driver error.
  */
+/*
+ * Write `size` bytes to the UART device using uart_poll_out().
+ * The CDC-ACM UART driver's fifo_fill requires USB workqueue context
+ * (check_wq_ctx), which our threads do not have.  poll_out has no such
+ * restriction; for CDC-ACM it spins internally on a full TX ring.
+ */
+static int serial_poll_write(const struct device *dev, const uint8_t *buf, int size)
+{
+    for (int i = 0; i < size; i++) {
+        uart_poll_out(dev, buf[i]);
+    }
+    return size;
+}
+
 int serial_data_tx(const struct device *dev, const uint8_t *data, size_t len)
 {
     // Only one thread can write to the UART at a time.
@@ -63,7 +74,7 @@ int serial_data_tx(const struct device *dev, const uint8_t *data, size_t len)
 
     k_mutex_lock(&serial_tx_mutex, K_FOREVER);
     while (written < len) {
-        int n = uart_fifo_fill(dev, data + written, len - written);
+        int n = serial_poll_write(dev, data + written, (int)(len - written));
 
         if (n < 0) {
             k_mutex_unlock(&serial_tx_mutex);
@@ -223,6 +234,25 @@ static void handle_protocol_info(struct serial_config *config, uint8_t sequence_
                             sizeof(payload));
     ARG_UNUSED(sequence_number);
 }
+/*
+ * Read up to `size` bytes from the UART device using uart_poll_in().
+ * The CDC-ACM UART driver's fifo_read requires USB workqueue context
+ * (check_wq_ctx), which our serial RX thread does not have.  poll_in
+ * has no such restriction and works from any thread.
+ */
+static int serial_poll_read(const struct device *dev, uint8_t *buf, int size)
+{
+    int count = 0;
+
+    while (count < size) {
+        if (uart_poll_in(dev, &buf[count]) != 0) {
+            break;
+        }
+        count++;
+    }
+    return count;
+}
+
 /* Reads the frame body (payload plus, when the crc bit is set, the 4-byte
  * CRC32C trailer) from the FIFO into the client buffer. The running CRC is
  * updated with every byte read, so the payload need not be contiguous.
@@ -245,7 +275,7 @@ static int serial_read_frame_body(struct serial_config *config)
      * a split trailer is not fatal). */
     if (frame_type == SERIAL_TYPE_PROTOCOL_INFO && length == 0) {
         if (has_crc) {
-            (void)uart_fifo_read(dev, config->trailer, SERIAL_CRC_LEN);
+            (void)serial_poll_read(dev, config->trailer, SERIAL_CRC_LEN);
         }
         return 0;
     }
@@ -259,7 +289,7 @@ static int serial_read_frame_body(struct serial_config *config)
             if (frame_type == SERIAL_TYPE_PROTOCOL_INFO) {
                 uint8_t discard[64];
                 size_t to_read = MIN(buffer_size, sizeof(discard));
-                int n = uart_fifo_read(dev, discard, to_read);
+                int n = serial_poll_read(dev, discard, to_read);
                 if (n < 0) {
                     return n;
                 }
@@ -278,7 +308,7 @@ static int serial_read_frame_body(struct serial_config *config)
                 callbacks->message_complete == NULL) {
                 uint8_t discard[64];
                 size_t to_read = MIN(buffer_size, sizeof(discard));
-                int n = uart_fifo_read(dev, discard, to_read);
+                int n = serial_poll_read(dev, discard, to_read);
                 if (n < 0) {
                     return n;
                 }
@@ -301,7 +331,7 @@ static int serial_read_frame_body(struct serial_config *config)
                  * bulk-OUT endpoint is never re-armed, and all subsequent RX
                  * dies until a USB re-enumeration. */
                 uint8_t drain[64];
-                while (uart_fifo_read(dev, drain, sizeof(drain)) > 0) {
+                while (serial_poll_read(dev, drain, sizeof(drain)) > 0) {
                     /* discard */
                 }
                 config->parsing_state = PARSING_STATE_TYPE;
@@ -313,7 +343,7 @@ static int serial_read_frame_body(struct serial_config *config)
             /* `data_buffer` already points at &buf[bytes_read]: the client
              * offsets by its cumulative committed length, which equals
              * bytes_read for the in-flight frame. No extra offset here. */
-            int n = uart_fifo_read(dev, data_buffer, buffer_size);
+            int n = serial_poll_read(dev, data_buffer, buffer_size);
             if (n < 0) {
                 return n;
             }
@@ -328,8 +358,8 @@ static int serial_read_frame_body(struct serial_config *config)
         } else {
             /* Trailer phase (crc bit set). */
             size_t to_read = SERIAL_CRC_LEN - config->trailer_read;
-            int n = uart_fifo_read(dev, config->trailer + config->trailer_read,
-                                   to_read);
+            int n = serial_poll_read(dev, config->trailer + config->trailer_read,
+                                     to_read);
             if (n < 0) {
                 return n;
             }
@@ -434,11 +464,15 @@ static void serial_dispatch_frame(struct serial_config *config)
     config->bytes_read = 0;
     config->trailer_read = 0;
 
-    uart_irq_rx_enable(dev);
+    /* RX re-enable not needed: the polling loop in serial_rx_thread_fn
+     * reads directly from the ring buffer via uart_poll_in. */
 }
-/* Dedicated RX thread. Owns every FIFO read: header parse, body read, CRC
- * verify, dispatch, and ACK. Blocks on serial_rx_sem until the UART callback
- * signals that new data has landed in the CDC ACM RX ring. */
+/* Dedicated RX thread. Polls the UART for bytes (uart_poll_in) and feeds
+ * them through the frame-parser state machine.  Polling is required for
+ * the CDC-ACM backend: its fifo_read / irq_rx_ready / irq_rx_enable all
+ * require USB workqueue context (check_wq_ctx), which this thread does not
+ * have.  poll_in has no such restriction.  A 1 ms sleep when the FIFO is
+ * empty keeps CPU usage negligible. */
 static void serial_rx_thread_fn(void *arg, void *arg1, void *arg2)
 {
     ARG_UNUSED(arg1);
@@ -448,117 +482,113 @@ static void serial_rx_thread_fn(void *arg, void *arg1, void *arg2)
     uint8_t b;
 
     while (true) {
-        k_sem_take(&serial_rx_sem, K_FOREVER);
+        if (serial_poll_read(dev, &b, 1) != 1) {
+            k_msleep(1);
+            continue;
+        }
 
-        /* Drain every complete frame currently in the FIFO. The loop exits
-         * when the FIFO is empty (mid-header or mid-body), at which point the
-         * thread blocks on the semaphore until the next RX event. */
-        while (true) {
-            /* Read header bytes until the frame body is pending (DATA) or the
-             * FIFO is empty. */
-            while (config->parsing_state != PARSING_STATE_DATA) {
-                if (uart_fifo_read(dev, &b, 1) != 1) {
-                    break;
-                }
-
-                switch (config->parsing_state) {
-                case PARSING_STATE_TYPE:
-                    *(uint8_t *)&config->serial_header = b;
-                    config->hdr_wire[0] = b;
-                    config->parsing_state = PARSING_STATE_SEQUENCE_NUMBER;
-                    config->bytes_read = 0;
-                    break;
-                case PARSING_STATE_SEQUENCE_NUMBER:
-                    (*((uint8_t *)&config->serial_header + 1)) = b;
-                    config->hdr_wire[1] = b;
-                    config->parsing_state = PARSING_STATE_LENGTH1;
-                    break;
-                case PARSING_STATE_LENGTH1:
-                    *(uint8_t *)&config->serial_header.length = b;
-                    config->hdr_wire[2] = b;
-                    config->parsing_state = PARSING_STATE_LENGTH2;
-                    break;
-                case PARSING_STATE_LENGTH2:
-                    (*((uint8_t *)&config->serial_header.length + 1)) = b;
-                    config->hdr_wire[3] = b;
-                    config->serial_header.length =
-                        sys_be16_to_cpu(config->serial_header.length);
-                    config->rx_crc = crc32_c(0U, config->hdr_wire, 4U, true, false);
-                    config->trailer_read = 0;
-                    if (config->serial_header.length == 0) {
-                        if (config->serial_header.no_ack &&
-                            config->serial_header.type == SERIAL_TYPE_PROTOCOL_INFO) {
-                            config->parsing_state = PARSING_STATE_DATA;
-                        } else if (!config->serial_header.no_ack) {
-                            config->parsing_state = PARSING_STATE_TYPE;
-                        } else {
-                            LOG_ERR("Invalid Serial Length: 0");
-                            config->parsing_state = PARSING_STATE_TYPE;
-                        }
-                    } else if (config->serial_header.length > SERIAL_MAX_PAYLOAD_LEN) {
-                        LOG_ERR("Payload too long: %u > %u",
-                                config->serial_header.length,
-                                SERIAL_MAX_PAYLOAD_LEN);
-                        struct SerialHeader ack = {
-                            .type = config->serial_header.type,
-                            .no_ack = false,
-                            .host = true,
-                            .error = ERROR_TYPE_LENGTH_TOO_LONG,
-                            .crc = config->crc_enabled,
-                            .reserved = 0,
-                            .sequence_number = config->serial_header.sequence_number,
-                            .length = sys_cpu_to_be16(0),
-                        };
-                        const uint8_t *ack_wire = (const uint8_t *)&ack;
-
-                        serial_data_tx(dev, ack_wire, sizeof(ack));
-                        if (config->crc_enabled) {
-                            uint32_t ack_crc = serial_frame_crc(ack_wire, NULL, 0U);
-                            uint8_t ack_trailer[SERIAL_CRC_LEN] = {
-                                (uint8_t)(ack_crc >> 24), (uint8_t)(ack_crc >> 16),
-                                (uint8_t)(ack_crc >> 8),  (uint8_t)(ack_crc),
-                            };
-                            serial_data_tx(dev, ack_trailer, sizeof(ack_trailer));
-                        }
+        /* Header-parsing state machine: one byte per iteration. */
+        while (config->parsing_state != PARSING_STATE_DATA) {
+            switch (config->parsing_state) {
+            case PARSING_STATE_TYPE:
+                *(uint8_t *)&config->serial_header = b;
+                config->hdr_wire[0] = b;
+                config->parsing_state = PARSING_STATE_SEQUENCE_NUMBER;
+                config->bytes_read = 0;
+                break;
+            case PARSING_STATE_SEQUENCE_NUMBER:
+                (*((uint8_t *)&config->serial_header + 1)) = b;
+                config->hdr_wire[1] = b;
+                config->parsing_state = PARSING_STATE_LENGTH1;
+                break;
+            case PARSING_STATE_LENGTH1:
+                *(uint8_t *)&config->serial_header.length = b;
+                config->hdr_wire[2] = b;
+                config->parsing_state = PARSING_STATE_LENGTH2;
+                break;
+            case PARSING_STATE_LENGTH2:
+                (*((uint8_t *)&config->serial_header.length + 1)) = b;
+                config->hdr_wire[3] = b;
+                config->serial_header.length =
+                    sys_be16_to_cpu(config->serial_header.length);
+                config->rx_crc = crc32_c(0U, config->hdr_wire, 4U, true, false);
+                config->trailer_read = 0;
+                if (config->serial_header.length == 0) {
+                    if (config->serial_header.no_ack &&
+                        config->serial_header.type == SERIAL_TYPE_PROTOCOL_INFO) {
+                        config->parsing_state = PARSING_STATE_DATA;
+                    } else if (!config->serial_header.no_ack) {
                         config->parsing_state = PARSING_STATE_TYPE;
                     } else {
-                        config->parsing_state = PARSING_STATE_DATA;
+                        LOG_ERR("Invalid Serial Length: 0");
+                        config->parsing_state = PARSING_STATE_TYPE;
                     }
-                    break;
-                default:
-                    LOG_ERR("Unknown parsing state: %d", config->parsing_state);
-                    break;
+                } else if (config->serial_header.length > SERIAL_MAX_PAYLOAD_LEN) {
+                    LOG_ERR("Payload too long: %u > %u",
+                            config->serial_header.length,
+                            SERIAL_MAX_PAYLOAD_LEN);
+                    struct SerialHeader ack = {
+                        .type = config->serial_header.type,
+                        .no_ack = false,
+                        .host = true,
+                        .error = ERROR_TYPE_LENGTH_TOO_LONG,
+                        .crc = config->crc_enabled,
+                        .reserved = 0,
+                        .sequence_number = config->serial_header.sequence_number,
+                        .length = sys_cpu_to_be16(0),
+                    };
+                    const uint8_t *ack_wire = (const uint8_t *)&ack;
+
+                    serial_data_tx(dev, ack_wire, sizeof(ack));
+                    if (config->crc_enabled) {
+                        uint32_t ack_crc = serial_frame_crc(ack_wire, NULL, 0U);
+                        uint8_t ack_trailer[SERIAL_CRC_LEN] = {
+                            (uint8_t)(ack_crc >> 24), (uint8_t)(ack_crc >> 16),
+                            (uint8_t)(ack_crc >> 8),  (uint8_t)(ack_crc),
+                        };
+                        serial_data_tx(dev, ack_trailer, sizeof(ack_trailer));
+                    }
+                    config->parsing_state = PARSING_STATE_TYPE;
+                } else {
+                    config->parsing_state = PARSING_STATE_DATA;
                 }
+                break;
+            default:
+                LOG_ERR("Unknown parsing state: %d", config->parsing_state);
+                config->parsing_state = PARSING_STATE_TYPE;
+                break;
             }
 
             if (config->parsing_state != PARSING_STATE_DATA) {
-                /* FIFO empty mid-header. Wait for more data. */
-                break;
+                break; /* need more header bytes */
             }
-
-            /* Read the frame body (payload + optional CRC trailer). */
-            int rc = serial_read_frame_body(config);
-            if (rc == -EAGAIN) {
-                /* FIFO empty mid-body. Wait for more data. */
-                break;
-            }
-            if (rc < 0) {
-                LOG_ERR("Frame body read error: %d", rc);
-                config->parsing_state = PARSING_STATE_TYPE;
-                config->bytes_read = 0;
-                config->trailer_read = 0;
-                continue;
-            }
-
-            /* Dispatch the complete frame. */
-            serial_dispatch_frame(config);
         }
+
+        if (config->parsing_state != PARSING_STATE_DATA) {
+            continue;
+        }
+
+        /* Read the frame body (payload + optional CRC trailer). */
+        int rc = serial_read_frame_body(config);
+        if (rc == -EAGAIN) {
+            continue; /* need more body bytes */
+        }
+        if (rc < 0) {
+            LOG_ERR("Frame body read error: %d", rc);
+            config->parsing_state = PARSING_STATE_TYPE;
+            config->bytes_read = 0;
+            config->trailer_read = 0;
+            continue;
+        }
+
+        /* Dispatch the complete frame. */
+        serial_dispatch_frame(config);
     }
 }
 
 
 
-void initialize_uart(struct serial_config *config)
+void initialize_uart(struct serial_config *config, bool enable_rx)
 {
     LOG_INF("Initializing UART...");
     const struct device *dev = config->serial_dev;
@@ -568,16 +598,20 @@ void initialize_uart(struct serial_config *config)
     config->rx_sequence_number = 0;
     config->tx_sequence_number = 0;
 
-    k_thread_create(&serial_rx_thread, serial_rx_stack,
-                    K_THREAD_STACK_SIZEOF(serial_rx_stack),
+    k_thread_create(&config->rx_thread, config->rx_thread_stack,
+                    sizeof(config->rx_thread_stack),
                     serial_rx_thread_fn, config, NULL, NULL,
                     K_PRIO_PREEMPT(7), 0, K_NO_WAIT);
-    k_thread_name_set(&serial_rx_thread, "serial_rx");
+    k_thread_name_set(&config->rx_thread, "serial_rx");
 
     uart_irq_callback_user_data_set(dev, uart_irq_callback, config);
 
-    LOG_INF("About to enable interrupts");
-    uart_irq_rx_enable(dev);
+    if (enable_rx) {
+        LOG_INF("About to enable interrupts");
+        uart_irq_rx_enable(dev);
+    } else {
+        LOG_INF("RX interrupts deferred");
+    }
 
     LOG_INF("UART initialized and RX thread started");
 }

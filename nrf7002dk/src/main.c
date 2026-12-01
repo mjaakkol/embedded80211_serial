@@ -444,6 +444,13 @@ int main(void)
 	}
 
 	net_mgmt_callback_init();
+extern void serial_usb_deferred_init(void);
+	/* Defer USB CDC-ACM serial RX thread init until after enumeration.
+	 * initialize_uart() creates a thread; calling it during SYS_INIT
+	 * disrupts USB enumeration.  The 3 s delay ensures the host has
+	 * completed SET_CONFIGURATION. */
+	k_sleep(K_MSEC(3000));
+	serial_usb_deferred_init();
 
 #ifdef CONFIG_WIFI_READY_LIB
 	ret = register_wifi_ready();
