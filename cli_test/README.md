@@ -17,6 +17,8 @@ It is intended for quick manual validation of host-to-device requests such as Wi
 - Query the Wi-Fi interface status (state, SSID, BSSID, RSSI, ...)
 - Run a Wi-Fi scan interleaved with a Bluetooth HCI command (coexistence demo)
 - Validate the Wi-Fi data path end-to-end (TX to AP, RX from air interface)
+- Acquire an IPv4 lease via DHCP and ping the default gateway over the Wi-Fi
+  data path (host-side smoltcp stack)
 
 
 ## Build
@@ -197,6 +199,47 @@ cargo run -- --port /dev/ttyACM2 broadcast-echo --iface-index 1
 Requires the device to be associated with an AP (station mode). The AP must
 be a known peer in the driver's FMAC peer table (the BSSID satisfies this).
 
+### 10. DHCP + ping to the default gateway
+
+Runs a full host-side network stack ([smoltcp]) over the `WIFI_DATA` traffic
+type: it acquires an IPv4 lease via DHCP, learns the default gateway, and
+sends ICMPv4 echo requests to that gateway until a reply arrives (or the
+per-packet timeout expires).
+
+```bash
+# Connect first, then DHCP + ping (4 echo requests, 1 s apart)
+cargo run -- --port /dev/ttyACM2 ping --ssid MyWiFi --psk MySecret123 --security psk
+
+# If the device is already associated, omit --ssid/--psk
+cargo run -- --port /dev/ttyACM2 ping
+
+# More echo requests, longer DHCP/ping timeouts, verbose progress
+cargo run -- --port /dev/ttyACM2 ping --ssid MyWiFi --psk MySecret123 -c 10 --dhcp-timeout-ms 60000 --ping-timeout-ms 5000 -v
+
+# Skip DHCP: use a static address and gateway
+cargo run -- --port /dev/ttyACM2 ping --ssid MyWiFi --psk MySecret123 --static-ip 172.16.0.200/16 --static-gateway 172.16.0.1
+```
+
+Options:
+
+- `-c, --count` number of echo requests (default `4`)
+- `--interval-ms` interval between echo requests (default `1000`)
+- `--dhcp-timeout-ms` max time to wait for a DHCP lease (default `30000`)
+- `--ping-timeout-ms` max time to wait for each echo reply (default `3000`)
+- `--mac` host MAC to use (defaults to the device vif MAC `62:34:56:78:9a:bc`)
+- `--allow-offlink-gateway` accept a gateway outside the leased subnet
+- `--static-ip` static IPv4 address (CIDR) to use instead of DHCP (e.g. `172.16.0.200/16`); must be paired with `--static-gateway`
+- `--static-gateway` static default gateway (used with `--static-ip`)
+- `-v, --verbose` print per-packet progress
+
+The host interface uses the device's fixed Wi-Fi vif MAC
+(`CONFIG_WIFI_FIXED_MAC_ADDRESS` in `nrf7002dk/prj.conf`) so the FMAC delivers
+unicast replies and the AP accepts TX from the associated station. The command
+exits non-zero on validation, DHCP, gateway, or ping failure.
+
+[smoltcp]: https://crates.io/crates/smoltcp
+
+
 ## Integration Test
 
 `tests/connect_disconnect.rs` repeats full connect/disconnect cycles against
@@ -220,6 +263,24 @@ Each cycle asserts: connect request accepted, interface reaches the
 connected state (carrier present, not dormant), disconnect request accepted,
 interface reaches the disconnected state (dormant). Without `INTEG_PORT` the
 test skips, so `cargo test` stays green on hosts without the device attached.
+
+`tests/ping.rs` connects to the SSID, acquires a DHCP lease over the Wi-Fi
+data path, and pings the default gateway. It fails if no lease is obtained or
+no echo reply arrives.
+
+| Variable           | Meaning                                        | Default        |
+|--------------------|------------------------------------------------|----------------|
+| `INTEG_PORT`       | serial port (required to run the test)         | *(skip if unset)* |
+| `INTEG_SSID`       | network SSID                                   | *(none)*       |
+| `INTEG_SECURITY`   | `none` / `wep` / `psk` / `sae` / `eap`         | `psk`          |
+| `INTEG_PSK`        | pre-shared key (required unless security is `none`) | *(none)*     |
+| `INTEG_PING_COUNT` | number of echo requests                        | `4`            |
+
+```bash
+INTEG_PORT=/dev/ttyACM2 INTEG_SSID=HappyHouse INTEG_SECURITY=psk INTEG_PSK=secret \
+    cargo test --test ping -- --nocapture
+```
+
 
 ## Notes
 

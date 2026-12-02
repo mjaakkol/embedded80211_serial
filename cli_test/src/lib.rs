@@ -4,4 +4,5 @@
 //! for the wire format and session API; [`mock`] provides a test serial
 //! port.
 pub mod mock;
+pub mod net;
 pub mod protocol;

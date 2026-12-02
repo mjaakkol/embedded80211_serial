@@ -17,6 +17,14 @@ K_MUTEX_DEFINE(serial_tx_mutex);
  * on the CDC ACM RX ring. The UART callback only signals this thread. */
 K_SEM_DEFINE(serial_rx_sem, 0, 1);
 
+/* Debug: volatile counters readable via J-Link to locate frame drops. */
+static volatile uint32_t dbg_dispatch_total;
+static volatile uint32_t dbg_seq_mismatch;
+static volatile uint32_t dbg_crc_mismatch;
+static volatile uint32_t dbg_buf_fail;
+static volatile uint32_t dbg_last_rx_seq;
+static volatile uint32_t dbg_last_hdr_seq;
+
 
 /* Bounded wait for TX FIFO space. A healthy host drains the CDC ACM ring at
  * ~128 KB/s (128 B per USB bulk transfer, 1 ms work schedule), so a full
@@ -323,6 +331,7 @@ static int serial_read_frame_body(struct serial_config *config)
 
             if (!callbacks->acquire_buffer(&data_buffer, buffer_size)) {
                 LOG_ERR("Buffer acquisition failed for type %d", frame_type);
+                dbg_buf_fail++;
                 send_ack(config, frame_type, config->serial_header.sequence_number,
                          ERROR_TYPE_OUT_OF_BUFFERS);
                 /* Drain remaining bytes so the CDC-ACM RX ring buffer cannot
@@ -384,6 +393,10 @@ static void serial_dispatch_frame(struct serial_config *config)
     const size_t length = config->serial_header.length;
     const bool has_crc = config->serial_header.crc != 0;
 
+    dbg_dispatch_total++;
+    dbg_last_rx_seq = config->rx_sequence_number;
+    dbg_last_hdr_seq = config->serial_header.sequence_number;
+
     /* Frame body complete. Verify the CRC32C trailer when requested. */
     if (has_crc) {
         uint32_t expected = ((uint32_t)config->trailer[0] << 24) |
@@ -396,6 +409,7 @@ static void serial_dispatch_frame(struct serial_config *config)
             LOG_ERR("CRC32C mismatch (type %u len %u): expected 0x%08x, got 0x%08x",
                     frame_type, (unsigned int)length, (unsigned int)expected,
                     (unsigned int)actual);
+            dbg_crc_mismatch++;
             /* Reject: the frame is corrupted. Signal it with LENGTH_TOO_LONG
              * (repurposed as the generic "frame not accepted" code) and echo
              * the expected sequence (unchanged) so the sender re-syncs and
@@ -438,6 +452,7 @@ static void serial_dispatch_frame(struct serial_config *config)
     if (config->rx_sequence_number != config->serial_header.sequence_number) {
         LOG_ERR("Incorrect sequence number: expected %u, received %u",
                 config->rx_sequence_number, config->serial_header.sequence_number);
+        dbg_seq_mismatch++;
         send_ack(config, frame_type, config->rx_sequence_number,
                  ERROR_TYPE_INCORRECT_SEQUENCE_NUMBER);
         /* Reset expected sequence to 0 per AGENTS spec. */

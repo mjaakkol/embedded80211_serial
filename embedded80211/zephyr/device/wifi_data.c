@@ -14,10 +14,7 @@
 
 
 LOG_MODULE_REGISTER(wifi_data, LOG_LEVEL_INF);
-/* Temporary TX MAC diagnostics (embedded80211) */
-static volatile uint8_t tx_macdbg_linkaddr[6];
-static volatile uint8_t tx_macdbg_frame_src[6];
-static volatile uint32_t tx_macdbg_count;
+
 
 /*
  * RX forwarding to the host: strong implementation of the nrf_wifi
@@ -93,11 +90,12 @@ bool nrf_wifi_if_rx_frm_hook(struct net_if *iface, struct net_pkt *pkt)
             	NET_EVENT_WIFI_CMD_DISCONNECT_COMPLETE)
 
 static struct net_if *wifi_iface;
-static struct net_if_dev* wifi_dev;
+static struct net_if_dev *wifi_dev;
+
 static struct net_mgmt_event_callback wifi_mgmt_cb;
 static size_t message_length;
 static uint8_t wifi_data_tx_buffer[1600];
-static uint32_t wifi_data_tx_count;
+
 
 
 static void wifi_mgmt_event_handler(struct net_mgmt_event_callback *cb,
@@ -167,27 +165,34 @@ void wifi_data_commit_data(size_t len)
 
 void wifi_data_message_complete(size_t len)
 {
-    /* Debug: volatile counter readable via J-Link to verify frames arrive */
-    static volatile uint32_t dbg_msg_count;
-    static volatile uint32_t dbg_l2_rc;
-    dbg_msg_count++;
     ARG_UNUSED(len);
 
     struct net_if *iface = wifi_iface;
     if (iface == NULL) {
-        LOG_ERR("Failed to get network interface for Wi-Fi device");
+        LOG_ERR("No Wi-Fi interface for TX");
         message_length = 0;
         return;
     }
 
-    struct net_pkt *pkt = net_pkt_alloc_with_buffer(iface, message_length, AF_UNSPEC, 0, K_FOREVER);
+    if (message_length < 14) {
+        LOG_ERR("Frame too short (%zu bytes), need >= 14 for Ethernet header",
+                message_length);
+        message_length = 0;
+        return;
+    }
 
+    struct net_pkt *pkt = net_pkt_alloc_with_buffer(iface, message_length,
+                                                    AF_UNSPEC, 0, K_FOREVER);
     if (pkt == NULL) {
-        LOG_ERR("Failed to acquire packet & buffer of size %zu", message_length);
+        LOG_ERR("Failed to alloc pkt buffer of size %zu", message_length);
         message_length = 0;
         return;
     }
-	net_pkt_set_ll_proto_type(pkt, NET_ETH_PTYPE_IP);
+
+    /* Extract ethertype from the frame header (bytes 12-13, big-endian). */
+    uint16_t ethertype = (uint16_t)((wifi_data_tx_buffer[12] << 8) |
+                                    wifi_data_tx_buffer[13]);
+    net_pkt_set_ll_proto_type(pkt, ethertype);
 
     if (net_pkt_write(pkt, wifi_data_tx_buffer, message_length) < 0) {
         LOG_ERR("Failed to write Wi-Fi data packet");
@@ -195,75 +200,37 @@ void wifi_data_message_complete(size_t len)
         message_length = 0;
         return;
     }
+    LOG_INF("wifi_data: frags_len=%u data[0..3]=%02x%02x%02x%02x",
+            (unsigned int)pkt->frags->len,
+            pkt->frags->data[0], pkt->frags->data[1],
+            pkt->frags->data[2], pkt->frags->data[3]);
 
-	/* Log raw buffer before MAC rewrite */
-	{
-		LOG_INF("RAW: len=%zu first14=%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",
-			message_length,
-			wifi_data_tx_buffer[0], wifi_data_tx_buffer[1], wifi_data_tx_buffer[2],
-			wifi_data_tx_buffer[3], wifi_data_tx_buffer[4], wifi_data_tx_buffer[5],
-			wifi_data_tx_buffer[6], wifi_data_tx_buffer[7], wifi_data_tx_buffer[8],
-			wifi_data_tx_buffer[9], wifi_data_tx_buffer[10], wifi_data_tx_buffer[11],
-			wifi_data_tx_buffer[12], wifi_data_tx_buffer[13]);
-	}
-	/* Debug: print DHCP header bytes to verify payload transfer */
-	{
-		if (message_length >= 24) {
-			LOG_INF("DHCP: op=%u hwtype=%u hlen=%u xid=%02x%02x%02x%02x msgtype=%u",
-				wifi_data_tx_buffer[14], wifi_data_tx_buffer[15],
-				wifi_data_tx_buffer[16],
-				wifi_data_tx_buffer[18], wifi_data_tx_buffer[19],
-				wifi_data_tx_buffer[20], wifi_data_tx_buffer[21],
-				(message_length >= 67) ? wifi_data_tx_buffer[14+53] : 0);
-		}
-	}
-	/* Debug: print actual DHCP header at correct offset (14+20+8=42) */
-	{
-		if (message_length >= 46) {
-			LOG_INF("DHCP42: op=%u hwtype=%u hlen=%u hops=%u",
-				wifi_data_tx_buffer[42], wifi_data_tx_buffer[43],
-				wifi_data_tx_buffer[44], wifi_data_tx_buffer[45]);
-		}
-	}
+    size_t tx_len = message_length;
+    message_length = 0;
 
-	/* Debug: print FMAC vif state pointer for pylink inspection */
-	{
-		const struct device *wdev = net_if_get_device(iface);
-		LOG_INF("FMAC dev=%p vif_ctx=%p", (void *)wdev,
-			wdev ? (void *)wdev->data : NULL);
-	}
+    net_pkt_cursor_init(pkt);
+    enum net_verdict verdict = net_if_send_data(iface, pkt);
+    LOG_INF("wifi_data: net_if_send_data verdict=%d len=%zu type=0x%04x",
+            (int)verdict, tx_len, ethertype);
 
-	/* Bypass net_send_data(): the NET_IF_LOWER_UP flag is set but
-	 * net_if_send() still drops with -ENETDOWN. Call the L2 send
-	 * directly to reach nrf_wifi_if_send().
-	 */
-	size_t tx_len = message_length;
-	message_length = 0;
+    /* Send verdict back to host as a debug WIFI_DATA frame:
+     * [0xDEADBEEF magic (4B LE)][verdict (4B LE)] = 8 bytes.
+     */
+    {
+        int32_t v = (int32_t)verdict;
+        uint8_t dbg[8];
+        dbg[0] = 0xEF; dbg[1] = 0xBE; dbg[2] = 0xAD; dbg[3] = 0xDE;
+        dbg[4] = (uint8_t)(v & 0xFF);
+        dbg[5] = (uint8_t)((v >> 8) & 0xFF);
+        dbg[6] = (uint8_t)((v >> 16) & 0xFF);
+        dbg[7] = (uint8_t)((v >> 24) & 0xFF);
+        serial_mux_send(SERIAL_TYPE_WIFI_DATA, dbg, sizeof(dbg));
+    }
 
-	/* Log Ethernet header for debugging */
-	{
-		uint8_t *frame = net_pkt_data(pkt);
-		if (frame != NULL && tx_len >= 14) {
-			LOG_INF("ETH: dst=%02x:%02x:%02x:%02x:%02x:%02x src=%02x:%02x:%02x:%02x:%02x:%02x type=0x%04x",
-				frame[0], frame[1], frame[2], frame[3], frame[4], frame[5],
-				frame[6], frame[7], frame[8], frame[9], frame[10], frame[11],
-				(frame[12] << 8) | frame[13]);
-		}
-	}
-
-	const struct net_l2 *l2 = net_if_l2(iface);
-	if (l2 == NULL || l2->send == NULL) {
-		LOG_ERR("No L2 send function for WiFi iface");
-		net_pkt_unref(pkt);
-		return;
-	}
-	int l2_rc = l2->send(iface, pkt);
-	dbg_l2_rc = (uint32_t)l2_rc;
-	LOG_INF("wifi_data: L2 send rc=%d len=%zu count=%u", l2_rc, tx_len, (unsigned)wifi_data_tx_count);
-	if (l2_rc < 0) {
-		LOG_ERR("wifi_data: L2 send failed: %d", l2_rc);
-		net_pkt_unref(pkt);
-	}
+    if (verdict == NET_DROP) {
+        LOG_ERR("wifi_data: net_if_send_data dropped pkt");
+        net_pkt_unref(pkt);
+    }
 }
 
 

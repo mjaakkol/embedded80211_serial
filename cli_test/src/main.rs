@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use clap::{Parser, Subcommand, ValueEnum};
 
 use cli_test::protocol::network_interface::NetIfType;
-use cli_test::protocol::wifi_mgmt::WifiSecurityType;
+use cli_test::protocol::wifi_mgmt::{WifiInterfaceState, WifiSecurityType};
 use cli_test::protocol::{
     Frame, HCI_OP_READ_BD_ADDR, HCI_OP_READ_LOCAL_SUPPORTED_COMMANDS,
     HCI_OP_READ_LOCAL_SUPPORTED_FEATURES, HCI_OP_READ_LOCAL_VERSION, HCI_OP_RESET,
@@ -120,6 +120,59 @@ enum Commands {
     BroadcastEcho {
         #[arg(short = 'i', long, default_value_t = 0)]
         iface_index: u32,
+    },
+    /// Acquire an IPv4 lease via DHCP and ping the default gateway over the
+    /// Wi-Fi data path, running a smoltcp stack on the host.
+    Ping {
+        #[arg(short = 'i', long, default_value_t = 0)]
+        iface_index: u32,
+
+        /// SSID to connect to first (omit if already associated)
+        #[arg(long)]
+        ssid: Option<String>,
+
+        /// Pre-shared key for the SSID
+        #[arg(long)]
+        psk: Option<String>,
+
+        #[arg(short = 's', long, value_enum, default_value_t = ConnectSecurityArg::Psk)]
+        security: ConnectSecurityArg,
+
+        /// Number of echo requests to send
+        #[arg(short = 'c', long, default_value_t = 4)]
+        count: u32,
+
+        /// Interval between echo requests in milliseconds
+        #[arg(long, default_value_t = 1000)]
+        interval_ms: u64,
+
+        /// Maximum time to wait for a DHCP lease in milliseconds
+        #[arg(long, default_value_t = 30000)]
+        dhcp_timeout_ms: u64,
+
+        /// Maximum time to wait for each echo reply in milliseconds
+        #[arg(long, default_value_t = 3000)]
+        ping_timeout_ms: u64,
+
+        /// Host MAC to use (defaults to the device vif MAC)
+        #[arg(long)]
+        mac: Option<String>,
+
+        /// Allow a gateway that is not on the leased subnet
+        #[arg(long)]
+        allow_offlink_gateway: bool,
+
+        /// Static IPv4 address (CIDR) to use instead of DHCP, e.g. 172.16.0.200/16
+        #[arg(long)]
+        static_ip: Option<String>,
+
+        /// Static default gateway (used with --static-ip)
+        #[arg(long)]
+        static_gateway: Option<String>,
+
+        /// Print verbose progress
+        #[arg(short = 'v', long)]
+        verbose: bool,
     },
     /// Raw USB CDC-ACM echo test: send a 4-byte BE length header + payload,
     /// expect the same data echoed back. No link protocol handshake.
@@ -582,6 +635,7 @@ fn main() {
             | Commands::Hci { .. }
             | Commands::Coexist { .. }
             | Commands::BroadcastEcho { .. }
+            | Commands::Ping { .. }
             | Commands::SerialTest { .. } => unreachable!("filtered by the guard above"),
         }
         return;
@@ -1095,6 +1149,184 @@ fn main() {
                 eprintln!("FAIL: wifi data path validation failed");
                 std::process::exit(1);
             }
+        }
+        Commands::Ping {
+            iface_index,
+            ssid,
+            psk,
+            security,
+            count,
+            interval_ms,
+            dhcp_timeout_ms,
+            ping_timeout_ms,
+            mac,
+            allow_offlink_gateway,
+            static_ip,
+            static_gateway,
+            verbose,
+        } => {
+            let interval = Duration::from_millis(interval_ms);
+            let dhcp_timeout = Duration::from_millis(dhcp_timeout_ms);
+            let ping_timeout = Duration::from_millis(ping_timeout_ms);
+
+            // Validate parameters before any device I/O.
+            if let Err(e) =
+                cli_test::net::validate_ping_params(count, interval, dhcp_timeout, ping_timeout)
+            {
+                die(&e);
+            }
+
+            // Resolve and validate the host MAC (defaults to the device vif MAC).
+            let mac = match mac.as_deref().map(cli_test::net::parse_mac).transpose() {
+                Ok(Some(m)) => m,
+                Ok(None) => cli_test::net::DEFAULT_MAC,
+                Err(e) => die(&e),
+            };
+            if let Err(e) = cli_test::net::validate_mac(&mac) {
+                die(&e);
+            }
+
+            // Parse the optional static IP configuration (must be given together).
+            let (static_cidr, static_gw) = match (static_ip, static_gateway) {
+                (Some(ip), Some(gw)) => {
+                    let cidr: smoltcp::wire::Ipv4Cidr = match ip.parse() {
+                        Ok(c) => c,
+                        Err(_) => die(&format!("invalid --static-ip '{ip}'")),
+                    };
+                    let gw: smoltcp::wire::Ipv4Address = match gw.parse() {
+                        Ok(g) => g,
+                        Err(_) => die(&format!("invalid --static-gateway '{gw}'")),
+                    };
+                    (Some(cidr), Some(gw))
+                }
+                (None, None) => (None, None),
+                _ => die(&"--static-ip and --static-gateway must be given together"),
+            };
+
+            // Ensure we are associated: connect if an SSID was given, otherwise
+            // verify the current interface state.
+            if let Some(ssid) = &ssid {
+                if !matches!(security, ConnectSecurityArg::None) && psk.is_none() {
+                    eprintln!("--psk is required for selected security mode");
+                    std::process::exit(1);
+                }
+                let payload = connect_request_payload(
+                    iface_index,
+                    ssid,
+                    psk.as_deref(),
+                    security.to_proto(),
+                    10000,
+                );
+                let frame = match session.request(
+                    SerialType::WifiMgmt,
+                    &payload,
+                    deadline,
+                    &is_wifi_mgmt_response,
+                ) {
+                    Ok(frame) => frame,
+                    Err(e) => die(&e),
+                };
+                match format_status_response(&frame) {
+                    Ok(message) => eprintln!("{message}"),
+                    Err(message) => die(&message),
+                }
+                // The connect is asynchronous: wait for the association to
+                // complete (state CONNECTED) before starting DHCP.
+                let assoc_deadline = Instant::now() + Duration::from_secs(30);
+                loop {
+                    let status_frame = match session.request(
+                        SerialType::WifiMgmt,
+                        &iface_status_request_payload(iface_index),
+                        deadline,
+                        &is_wifi_mgmt_response,
+                    ) {
+                        Ok(frame) => frame,
+                        Err(e) => die(&e),
+                    };
+                    let status = match decode_iface_status_response(&status_frame) {
+                        Ok(s) => s,
+                        Err(e) => die(&format!("Failed to decode interface status: {e}")),
+                    };
+                    if status.state == WifiInterfaceState::WifiStateConnected as i32 {
+                        eprintln!("Associated (state=CONNECTED)");
+                        break;
+                    }
+                    if Instant::now() >= assoc_deadline {
+                        die(&format!(
+                            "timed out waiting for association (state={})",
+                            status.state
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            } else {
+                let status_frame = match session.request(
+                    SerialType::WifiMgmt,
+                    &iface_status_request_payload(iface_index),
+                    deadline,
+                    &is_wifi_mgmt_response,
+                ) {
+                    Ok(frame) => frame,
+                    Err(e) => die(&e),
+                };
+                let status = match decode_iface_status_response(&status_frame) {
+                    Ok(s) => s,
+                    Err(e) => die(&format!("Failed to decode interface status: {e}")),
+                };
+                if status.state != WifiInterfaceState::WifiStateConnected as i32 {
+                    die(&format!(
+                        "interface is not connected (state={}); pass --ssid/--psk to connect first",
+                        status.state
+                    ));
+                }
+            }
+
+            // Run the DHCP + ping flow (moves the session into the stack).
+            let params = cli_test::net::PingParams {
+                count,
+                interval,
+                dhcp_timeout,
+                ping_timeout,
+                allow_offlink: allow_offlink_gateway,
+                ident: 0x22b,
+                verbose,
+                static_cidr,
+                static_gateway: static_gw,
+            };
+            let summary = match cli_test::net::run_ping(session, mac, params) {
+                Ok(summary) => summary,
+                Err(e) => die(&e),
+            };
+
+            // Print the summary.
+            println!(
+                "DHCP lease: {} (gateway {})",
+                summary.lease.cidr, summary.gateway
+            );
+            for dns in &summary.lease.dns_servers {
+                println!("  DNS: {dns}");
+            }
+            println!();
+            let rtt_ms: Vec<f64> = summary
+                .results
+                .iter()
+                .map(|r| r.rtt.as_secs_f64() * 1000.0)
+                .collect();
+            for (r, ms) in summary.results.iter().zip(rtt_ms.iter()) {
+                println!("  seq {} time {:.3} ms", r.seq, ms);
+            }
+            let sent = summary.results.len();
+            let lost = count as usize - sent;
+            let min = rtt_ms.iter().fold(f64::INFINITY, |a, b| a.min(*b));
+            let max = rtt_ms.iter().fold(f64::NEG_INFINITY, |a, b| a.max(*b));
+            let avg = rtt_ms.iter().sum::<f64>() / rtt_ms.len() as f64;
+            println!();
+            println!("--- {} ping statistics ---", summary.gateway);
+            println!(
+                "{count} transmitted, {sent} received, {}% packet loss",
+                (lost * 100) / count as usize
+            );
+            println!("rtt min/avg/max = {min:.3}/{avg:.3}/{max:.3} ms");
         }
         Commands::Test { .. } | Commands::List | Commands::SerialTest { .. } => unreachable!(),
     }
