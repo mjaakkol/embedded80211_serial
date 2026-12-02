@@ -2,6 +2,7 @@
 #include <zephyr/logging/log.h>
 #include <zephyr/net/ethernet.h>
 #include <zephyr/net/net_if.h>
+#include <zephyr/net/net_l2.h>
 #include <zephyr/net/net_ip.h>
 #include <zephyr/net/net_pkt.h>
 #include <zephyr/net/wifi_mgmt.h>
@@ -200,7 +201,8 @@ void wifi_data_message_complete(size_t len)
         message_length = 0;
         return;
     }
-    LOG_INF("wifi_data: frags_len=%u data[0..3]=%02x%02x%02x%02x",
+    LOG_INF("wifi_data: pkt=%p frags=%p frags_len=%u data[0..3]=%02x%02x%02x%02x",
+            (void *)pkt, (void *)pkt->frags,
             (unsigned int)pkt->frags->len,
             pkt->frags->data[0], pkt->frags->data[1],
             pkt->frags->data[2], pkt->frags->data[3]);
@@ -209,15 +211,26 @@ void wifi_data_message_complete(size_t len)
     message_length = 0;
 
     net_pkt_cursor_init(pkt);
-    enum net_verdict verdict = net_if_send_data(iface, pkt);
-    LOG_INF("wifi_data: net_if_send_data verdict=%d len=%zu type=0x%04x",
-            (int)verdict, tx_len, ethertype);
 
-    /* Send verdict back to host as a debug WIFI_DATA frame:
-     * [0xDEADBEEF magic (4B LE)][verdict (4B LE)] = 8 bytes.
+    /* Send directly to the L2 driver, bypassing the network stack TX queue.
+     * This ensures the packet length is preserved end-to-end.
+     */
+    const struct net_l2 *l2 = net_if_l2(iface);
+    if (l2 == NULL || l2->send == NULL) {
+        LOG_ERR("wifi_data: no L2 send for iface");
+        net_pkt_unref(pkt);
+        return;
+    }
+
+    int rc = l2->send(iface, pkt);
+    LOG_INF("wifi_data: l2->send rc=%d len=%zu type=0x%04x",
+            rc, tx_len, ethertype);
+
+    /* Send result back to host as a debug WIFI_DATA frame:
+     * [0xDEADBEEF magic (4B LE)][rc (4B LE)] = 8 bytes.
      */
     {
-        int32_t v = (int32_t)verdict;
+        int32_t v = (int32_t)rc;
         uint8_t dbg[8];
         dbg[0] = 0xEF; dbg[1] = 0xBE; dbg[2] = 0xAD; dbg[3] = 0xDE;
         dbg[4] = (uint8_t)(v & 0xFF);
@@ -227,10 +240,11 @@ void wifi_data_message_complete(size_t len)
         serial_mux_send(SERIAL_TYPE_WIFI_DATA, dbg, sizeof(dbg));
     }
 
-    if (verdict == NET_DROP) {
-        LOG_ERR("wifi_data: net_if_send_data dropped pkt");
-        net_pkt_unref(pkt);
+    if (rc < 0) {
+        LOG_ERR("wifi_data: l2->send failed: %d", rc);
     }
+    /* Driver does not take ownership of net_pkt; caller always frees. */
+    net_pkt_unref(pkt);
 }
 
 
