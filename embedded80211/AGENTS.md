@@ -26,6 +26,12 @@ Renode host app (`host/`).
 - `../../protos/` — protobuf schemas shared by device and host (generated via
   nanopb at build time; never committed).
 
+## Developed rules
+
+- Only use public APIs provided by Zephyr platform. Do not use board and vendor specific APIs.
+- Assume that hardware and related drivers work and the error is the application code. When hardware error is suspected, the evidence should be gathered through web search to validate the assumptions.
+- Agents are allowed to modify vendor code for adding traces to improve visibility to the code execution to expedite troubleshooting.
+
 ## Module rules
 
 - Keep the module build self-contained: a consumer only needs to add

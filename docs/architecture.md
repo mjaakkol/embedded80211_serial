@@ -298,6 +298,10 @@ capability matrix, risks, and the Phase 3–17 roadmap are in
 validation (scan, connect, AP, regulatory domain, power save,
 HCI commands) and runs hardware integration tests.
 
+## General protocol rules
+
+Host is running TCP/IP, DHCP and all protocols above link-layer.
+
 ## 8. Non-negotiable constraints
 
 - **Wire protocol is invariant**: 4-byte header layout, traffic types,
