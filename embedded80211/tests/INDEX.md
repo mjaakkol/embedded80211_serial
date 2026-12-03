@@ -154,8 +154,8 @@ chmod +x run_tests.sh
 ```bash
 cd zephyr/tests
 
-export ZEPHYR_BASE=/opt/nordic/ncs/v3.4.1/zephyr
-export ZEPHYR_SDK_INSTALL_DIR=/opt/nordic/ncs/toolchains/97226bad62/opt/zephyr-sdk
+export ZEPHYR_BASE=/home/mikko/ncs/v3.4.3/zephyr
+export ZEPHYR_SDK_INSTALL_DIR=/home/mikko/ncs/toolchains/197d1ad490/opt/zephyr-sdk
 export ZEPHYR_TOOLCHAIN_VARIANT=zephyr
 
 west build -p always -b qemu_cortex_m3 .
@@ -270,15 +270,15 @@ Note: Tests only use Zephyr core APIs, no hardware drivers needed.
 
 ## Dependencies
 
-- **NCS v3.4.1** (Zephyr 4.2, or compatible)
+- **NCS v3.4.3** (Zephyr 4.4.2, or compatible)
 - **CMake 3.20+**
 - **Zephyr SDK**
 - **ztest** (built into Zephyr)
 
 Set environment:
 ```bash
-export ZEPHYR_BASE=/opt/nordic/ncs/v3.4.1/zephyr
-export ZEPHYR_SDK_INSTALL_DIR=/opt/nordic/ncs/toolchains/97226bad62/opt/zephyr-sdk
+export ZEPHYR_BASE=/home/mikko/ncs/v3.4.3/zephyr
+export ZEPHYR_SDK_INSTALL_DIR=/home/mikko/ncs/toolchains/197d1ad490/opt/zephyr-sdk
 export ZEPHYR_TOOLCHAIN_VARIANT=zephyr
 ```
 
@@ -365,7 +365,7 @@ Full details → [TEST_REFERENCE.md](TEST_REFERENCE.md)
 - **Test Suite Version:** 1.0
 - **Protocol Version Tested:** 1
 - **AGENTS.md Version:** Current (as of project start)
-- **Zephyr Version:** 4.2 (NCS v3.4.1)
+- **Zephyr Version:** 4.4.2 (NCS v3.4.3)
 - **Last Updated:** May 11, 2026
 
 ---

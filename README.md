@@ -28,12 +28,15 @@ design decisions are recorded as ADRs in
 
 ## Prerequisites
 
-- **NCS v3.4.1** (west workspace) with `zephyr-env.sh` / `env.sh` sourced
+- **NCS v3.4.3** (west workspace) with `zephyr-env.sh` / `env.sh` sourced
   before any `west` command.
 - **Hardware (optional, for E2E)**: nRF7002 DK. The DK's **target USB
   connector must be plugged in** — it provides VBUS (without it the 16 MHz
   HSE does not start and all communication fails) and carries the protocol
   bus on CDC-ACM interface `CDC_ACM_0`.
+- **USB baseline**: [`docs/usb-baseline.md`](docs/usb-baseline.md) is the
+  known-good USB configuration (NCS version, required SDK patch, working
+  J-Link, flash procedure, validation). Consult it first if USB misbehaves.
 - **Renode** (for the host app): `run_renode.sh` finds it via `$RENODE`,
   `PATH`, or `~/tools/renode/Renode.app/Contents/MacOS/renode`.
 - **For `cli_test`**: Rust, `protoc`, and on Linux the `libudev` dev files.

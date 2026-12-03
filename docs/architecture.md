@@ -23,7 +23,7 @@ The key philosophy is to expose Zephyr WiFi management & data, and net_if interf
 
 | Area | Choice | Notes |
 |------|--------|-------|
-| Device firmware | C, Zephyr (NCS v3.4.1) | nRF7002 DK: nRF5340 app core + nRF70 radio core |
+| Device firmware | C, Zephyr (NCS v3.4.3) | nRF7002 DK: nRF5340 app core + nRF70 radio core |
 | Host (reference) | C, Zephyr | `renode_cortex_m3` app (Renode) + hardware over USB CDC-ACM |
 | Host (Linux) | C, kernel cfg80211 driver | planning — see [../linux/README.md](../linux/README.md) |
 | Tooling | Rust 2024 | `cli_test` CLI + integration tests |

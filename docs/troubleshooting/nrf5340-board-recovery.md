@@ -4,6 +4,11 @@
 **Last verified:** 2026-11-30 — recovered a locked board, re-flashed `usb_acm_test`,
 USB enumerated (`2fe3:0001`), 300 s ACM stability test PASS.
 
+> **Working-setup reference:** [`../usb-baseline.md`](../usb-baseline.md) is the
+> known-good USB configuration (NCS version, required SDK patch, working J-Link
+> SN, flash procedure). If USB is silent but the board *does* enumerate, check
+> the baseline's "five pillars" before assuming a board lock.
+
 ## TL;DR — symptom → cause
 
 Board **stops enumerating USB** (no `2fe3`), the CPU is **alive** (SWD reaches a
