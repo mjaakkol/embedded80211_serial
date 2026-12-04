@@ -28,6 +28,7 @@
 #include <string.h>
 #include <zephyr/logging/log.h>
 
+extern int usbd_stack_init(void);
 LOG_MODULE_REGISTER(usb_acm_echo, LOG_LEVEL_INF);
 
 #define ECHO_MAX_PAYLOAD   4096
@@ -164,8 +165,12 @@ K_THREAD_DEFINE(echo_thread, 2048, echo_thread_fn, NULL, NULL, NULL,
 
 int main(void)
 {
+	int err = usbd_stack_init();
+	if (err) {
+		return err;
+	}
+
 	if (!device_is_ready(uart)) {
-		LOG_ERR("CDC ACM UART device not ready");
 		return -ENODEV;
 	}
 	return 0;

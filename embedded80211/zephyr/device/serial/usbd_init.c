@@ -33,15 +33,22 @@ USBD_DEVICE_DEFINE(embedded80211_usbd,
 		   USB_DEVICE_VID, USB_DEVICE_PID);
 
 USBD_DESC_LANG_DEFINE(usbd_lang);
-USBD_DESC_MANUFACTURER_DEFINE(usbd_mfr, "Test Vendor");
-USBD_DESC_PRODUCT_DEFINE(usbd_product, "My Zephyr CDC-ACM Device");
+USBD_DESC_MANUFACTURER_DEFINE(usbd_mfr, "Zephyr");
+USBD_DESC_PRODUCT_DEFINE(usbd_product, "acm-" CONFIG_BOARD);
 IF_ENABLED(CONFIG_HWINFO, (USBD_DESC_SERIAL_NUMBER_DEFINE(usbd_sn)));
 
 USBD_DESC_CONFIG_DEFINE(usbd_fs_cfg_desc, "FS Configuration");
+USBD_DESC_CONFIG_DEFINE(usbd_hs_cfg_desc, "HS Configuration");
 
-USBD_CONFIGURATION_DEFINE(usbd_fs_config, 0, 125, &usbd_fs_cfg_desc);
+#define USB_CFG_ATTRS	USB_SCD_SELF_POWERED
+#define USB_MAX_POWER_MA	125
 
-static int usbd_stack_init(void)
+USBD_CONFIGURATION_DEFINE(usbd_fs_config, USB_CFG_ATTRS, USB_MAX_POWER_MA,
+			   &usbd_fs_cfg_desc);
+USBD_CONFIGURATION_DEFINE(usbd_hs_config, USB_CFG_ATTRS, USB_MAX_POWER_MA,
+			   &usbd_hs_cfg_desc);
+
+int usbd_stack_init(void)
 {
 	int err;
 
@@ -71,26 +78,53 @@ static int usbd_stack_init(void)
 		return err;
 	}
 
+	if (USBD_SUPPORTS_HIGH_SPEED &&
+	    usbd_caps_speed(&embedded80211_usbd) == USBD_SPEED_HS) {
+		err = usbd_add_configuration(&embedded80211_usbd, USBD_SPEED_HS,
+					     &usbd_hs_config);
+		if (err) {
+			LOG_ERR("Failed to add HS configuration (%d)", err);
+			return err;
+		}
+
+		err = usbd_register_all_classes(&embedded80211_usbd,
+						USBD_SPEED_HS, 1, NULL);
+		if (err) {
+			LOG_ERR("Failed to register HS classes (%d)", err);
+			return err;
+		}
+
+		err = usbd_device_set_code_triple(&embedded80211_usbd,
+						  USBD_SPEED_HS,
+						  USB_BCC_MISCELLANEOUS, 0x02, 0x01);
+		if (err) {
+			LOG_ERR("Failed to set HS code triple (%d)", err);
+			return err;
+		}
+	}
+
 	err = usbd_add_configuration(&embedded80211_usbd, USBD_SPEED_FS,
 				     &usbd_fs_config);
 	if (err) {
-		LOG_ERR("Failed to add configuration (%d)", err);
+		LOG_ERR("Failed to add FS configuration (%d)", err);
 		return err;
 	}
 
-	/* Register all enabled classes (binds cdc_acm_uart0 automatically) */
-	err = usbd_register_all_classes(&embedded80211_usbd, USBD_SPEED_FS, 1, NULL);
+	err = usbd_register_all_classes(&embedded80211_usbd, USBD_SPEED_FS, 1,
+					NULL);
 	if (err) {
-		LOG_ERR("Failed to register USB classes (%d)", err);
+		LOG_ERR("Failed to register FS classes (%d)", err);
 		return err;
 	}
 
 	err = usbd_device_set_code_triple(&embedded80211_usbd, USBD_SPEED_FS,
 					  USB_BCC_MISCELLANEOUS, 0x02, 0x01);
 	if (err) {
-		LOG_ERR("Failed to set code triple (%d)", err);
+		LOG_ERR("Failed to set FS code triple (%d)", err);
 		return err;
 	}
+
+	usbd_self_powered(&embedded80211_usbd, true);
 
 	err = usbd_init(&embedded80211_usbd);
 	if (err) {
@@ -104,9 +138,7 @@ static int usbd_stack_init(void)
 		return err;
 	}
 
-	LOG_INF("USB device stack enabled (VID 0x%04X, PID 0x%04X)",
+	LOG_INF("USB device stack initialized (VID 0x%04X, PID 0x%04X)",
 		USB_DEVICE_VID, USB_DEVICE_PID);
 	return 0;
 }
-
-SYS_INIT(usbd_stack_init, APPLICATION, CONFIG_APPLICATION_INIT_PRIORITY);

@@ -137,5 +137,55 @@ west build -p always -d usb_acm_test/build \
 #    tools/acm-stability-test.py /dev/ttyACM? --duration 30
 ```
 
+## nRF54LM20 DK
+
+**Status: VALIDATED 2026-12-03 on NCS v3.4.3 (Zephyr 4.4.2).**
+
+The nRF54LM20 DK uses a USB HS controller (DWC2 variant) with VBUS detection.
+The setup differs from the nRF7002 DK in several ways:
+
+### Board target
+
+```
+nrf54lm20dk/nrf54lm20a/cpuapp
+```
+
+### J-Link
+
+- On-board J-Link OB, SN `001051872132`.
+- Device: `NRF54LM20A_M33`.
+- Same flash procedure as nRF7002 DK (no `r` between `connect` and `loadfile`).
+
+### USBD initialization requirements
+
+The nRF54LM20's DWC2 driver selects `UDC_DRIVER_HAS_HIGH_SPEED_SUPPORT`, which
+sets `USBD_SUPPORTS_HIGH_SPEED=1`. This means:
+
+1. **HS configuration must be registered.** Without it, the USBD stack fails
+   silently and the device does not enumerate.
+2. **`usbd_self_powered()` must be called** before `usbd_init()`.
+3. **`usbd_enable()` must be called** after `usbd_init()`. The stock Zephyr
+   sample's `usbd_can_detect_vbus()` guard is misleading — the USBD thread's
+   VBUS_READY handler only publishes a message, it does not enable the UDC.
+
+The reference implementation is
+[`embedded80211/zephyr/device/serial/usbd_init.c`](../embedded80211/zephyr/device/serial/usbd_init.c).
+
+### No SDK patch needed
+
+The CDC-ACM TX drain patch (pillar 2 above) is not required on nRF54LM20.
+
+### Validation
+
+After flash the board enumerates as `2fe3:0001` "acm-nrf54lm20dk".
+
+```sh
+lsusb | grep 2fe3
+# Bus 001 Device 096: ID 2fe3:0001 NordicSemiconductor acm-nrf54lm20dk
+
+tools/acm-stability-test.py /dev/ttyACM? --duration 30
+# RESULT: PASS
+```
+
 If step 1 shows no diff, apply the patch (pillar 2) and rebuild — that is the
 most common reason a freshly-upgraded SDK goes silent.

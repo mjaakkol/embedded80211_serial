@@ -9,7 +9,7 @@
  * The console is SEGGER RTT (see prj.conf), NOT the CDC-ACM port, so log
  * output does not corrupt the echo data channel.
  */
-&usbd {
+&zephyr_udc0 {
     cdc_serial_uart: cdc_acm_uart1 {
         compatible = "zephyr,cdc-acm-uart";
         label = "CDC_ACM_0";
