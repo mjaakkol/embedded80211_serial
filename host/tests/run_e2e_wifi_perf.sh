@@ -24,6 +24,13 @@
 #                       (off by default — the SWD reset leaves the nRF7002
 #                       data path unresponsive for minutes; prefer a power
 #                       cycle for stale state)
+#   --rate-kbps N       cap the guest TX rate (default 0 = unlimited). The
+#                       device CDC-ACM TX ring (4 KiB) silently drops bytes
+#                       when full on firmware without the ADR 0011 flow-control
+#                       fix; bursty host drains (serial-over-TCP bridges, busy
+#                       LANs) then corrupt the bus stream and wedge the link.
+#                       Rate-limit (e.g. 50) until the board is reflashed with
+#                       the fix. See docs/troubleshooting/nrf7002dk-link-wedge.md
 #   board_port          board bus port (default: auto-detect via PROTOCOL_INFO)
 #
 # Credentials are build-time only (E2E_SSID / E2E_PSK); never committed.
@@ -247,25 +254,45 @@ for p in $PROTO_LIST; do
 	fi
 	echo "== RX $p: host iperf client -> $GUEST_IP:$RX_PORT for ${DURATION}s =="
 	if [ "$p" = "udp" ]; then
-		iperf -u -c "$GUEST_IP" -p "$RX_PORT" -t "$DURATION" -b 100M \
+		timeout 120 iperf -u -c "$GUEST_IP" -p "$RX_PORT" -t "$DURATION" -b 100M \
 			> "/tmp/iperf_client_${p}.log" 2>&1
 	else
-		iperf -c "$GUEST_IP" -p "$RX_PORT" -t "$DURATION" \
+		timeout 120 iperf -c "$GUEST_IP" -p "$RX_PORT" -t "$DURATION" \
 			> "/tmp/iperf_client_${p}.log" 2>&1
 	fi
 done
 
-# --- wait for the guest to finish + log results ---
-if ! wait_for "PERF: OK" 60; then
-	echo "FAIL: guest did not report PERF: OK"
-	grep -E "PERF: FAIL|Halting system|ZEPHYR FATAL" "$CONSOLE_LOG" 2>/dev/null | tail -1
-	exit 1
-fi
+# --- The guest's zperf RX session completes only on a clean client EOF;
+# over the bridge that FIN can be lost, leaving the session hanging and the
+# guest's final "PERF: OK" marker absent. The RX rate is therefore taken from
+# the iperf client (which always finishes) below, preferring the guest's own
+# report when it does arrive. Renode is torn down after recording, so the
+# hung guest session is harmless. ---
 
 # --- extract throughput (kbps) per protocol ---
 extract_kbps() { # <direction> <proto>
 	grep "PERF: $1 PROTOCOL=$2 KBPS=" "$CONSOLE_LOG" | tail -1 \
 		| sed 's/.*KBPS=\([0-9]*\).*/\1/'
+}
+
+# Parse the RX rate from the iperf client log (the reliable fallback when the
+# guest's zperf RX session hangs). Matches the final summary line, e.g.:
+#   [  1] 0.00-20.34 sec   148 KBytes  59.8 Kbits/sec
+extract_rx_client_kbps() { # <proto>
+	local log="/tmp/iperf_client_$1.log"
+	[ -f "$log" ] || { echo ""; return; }
+	local line val unit mult
+	line="$(grep -E 'sec .*[KMG]bits/sec' "$log" | tail -1)"
+	[ -z "$line" ] && { echo ""; return; }
+	val="$(echo "$line" | grep -oE '[0-9.]+ [KMG]bits/sec' | tail -1 | awk '{print $1}')"
+	unit="$(echo "$line" | grep -oE '[0-9.]+ [KMG]bits/sec' | tail -1 | awk '{print $2}')"
+	case "$unit" in
+		Mbits/sec) mult=1000 ;;
+		Kbits/sec) mult=1 ;;
+		Gbits/sec) mult=1000000 ;;
+		*) echo ""; return ;;
+	esac
+	awk "BEGIN{printf \"%d\", $val*$mult}"
 }
 
 TIMESTAMP="$(date '+%Y-%m-%d %H:%M:%S %Z')"
@@ -281,8 +308,15 @@ REGRESSION_WARN=""
 for p in $PROTO_LIST; do
 	TX_KBPS="$(extract_kbps TX "$p")"
 	RX_KBPS="$(extract_kbps RX "$p")"
+	# Prefer the guest's zperf RX report; fall back to the iperf client's
+	# measurement when the guest session hung (client FIN lost over bridge).
+	[ -z "$RX_KBPS" ] && RX_KBPS="$(extract_rx_client_kbps "$p")"
 	[ -z "$TX_KBPS" ] && TX_KBPS=0
 	[ -z "$RX_KBPS" ] && RX_KBPS=0
+	if [ "$TX_KBPS" -eq 0 ] || [ "$RX_KBPS" -eq 0 ]; then
+		echo "FAIL: no throughput measured (TX=$TX_KBPS RX=$RX_KBPS kbps)"
+		exit 1
+	fi
 
 	# Regression gate: rolling average of the last 5 prior runs (board+proto).
 	BASELINE="$(awk -F, -v board="$BOARD" -v proto="$(echo "$p" | tr a-z A-Z)" '

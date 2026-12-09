@@ -44,6 +44,17 @@ LOG_MODULE_REGISTER(bus, LOG_LEVEL_INF);
  */
 #define BUS_RX_RING_SLOTS 8U
 
+/* Desync recovery (ADR 0012): the device->host stream can lose bytes when
+ * the device CDC-ACM TX ring overflows under load; the frame parser then
+ * consumes payload as headers and never recovers on its own. After
+ * BUS_HUNT_STREAK consecutive invalid frames, rx_work arms a hunt: the ISR
+ * scans raw bytes for a PROTOCOL_INFO response signature (the query is
+ * sequence-exempt and the response has a fixed format) and resynchronizes
+ * the parser to the frame boundary that follows it. */
+#define BUS_HUNT_STREAK 4U
+#define BUS_HUNT_RETRY_MS 300
+#define BUS_HUNT_DEADLINE_MS 5000
+
 struct bus_rx_slot {
 	uint8_t buf[E80211_BUS_RX_BUF_SIZE];
 	struct bus_header hdr;
@@ -72,6 +83,16 @@ struct bus_state {
 	uint32_t rx_ring_tail;
 	/* Frames dropped because the ring was full when one completed. */
 	uint32_t rx_dropped;
+	/* Desync recovery state (see BUS_HUNT_* above). invalid_streak is
+	 * owned by rx_work; the hunt_* scan fields by the ISR; hunt and
+	 * hunt_deadline by rx_work/hunt_work. */
+	uint32_t invalid_streak;
+	volatile bool hunt;
+	uint8_t hunt_state;
+	uint8_t hunt_b1;
+	uint16_t hunt_skip;
+	int64_t hunt_deadline;
+	struct k_work_delayable hunt_work;
 	struct k_work rx_work;
 	/* Spinlock guarding the RX parse state machine against concurrent
 	 * access from the UART ISR and the RX work item.
@@ -172,6 +193,115 @@ static void bus_send_ack(enum SerialType type, uint8_t seq, enum ErrorType error
 	bus_send_raw(&ack, NULL, 0);
 }
 
+
+static void bus_send_pi_query(void)
+{
+	struct bus_header query = {
+		.type = SERIAL_TYPE_PROTOCOL_INFO,
+		.no_ack = true,
+		.host = false,
+		.error = 0,
+		.reserved = 0,
+		.seq = bus.tx_seq,
+		.length = 0,
+	};
+
+	/* PROTOCOL_INFO consumes no sequence slot: tx_seq unchanged. */
+	bus_send_raw(&query, NULL, 0);
+}
+
+/*
+ * Desync recovery scan (ISR context, rx_lock held): consume bytes looking
+ * for a PROTOCOL_INFO response signature — 0x27 (type 7 | host), any
+ * seq/crc byte, big-endian length 4, protocol version — then skip the
+ * remainder of that frame (3 payload bytes + CRC trailer when flagged) so
+ * the parser resumes at a known frame boundary. The host->device sequence
+ * state is unaffected by the desync (only the device->host stream is
+ * corrupted), so no sequence resynchronization is needed afterwards.
+ */
+static void bus_hunt_scan(const struct device *dev)
+{
+	uint8_t b;
+
+	while (bus.hunt && uart_fifo_read(dev, &b, 1) == 1) {
+		if (bus.hunt_skip > 0U) {
+			bus.hunt_skip--;
+			if (bus.hunt_skip == 0U) {
+				bus.hunt = false;
+				bus.hunt_state = 0;
+				bus.state = PARSING_STATE_TYPE;
+				bus.bytes_read = 0;
+				bus.trailer_read = 0;
+				bus.invalid_streak = 0;
+				LOG_WRN("Bus RX resynchronized (PI hunt)");
+			}
+			continue;
+		}
+
+		switch (bus.hunt_state) {
+		case 0:
+			if (b == 0x27U) {
+				bus.hunt_state = 1;
+			}
+			break;
+		case 1:
+			bus.hunt_b1 = b;
+			bus.hunt_state = 2;
+			break;
+		case 2:
+			bus.hunt_state = (b == 0x00U) ? 3 : 0;
+			break;
+		case 3:
+			bus.hunt_state = (b == 0x04U) ? 4 : 0;
+			break;
+		case 4:
+			if (b == SERIAL_PROTOCOL_VERSION) {
+				bus.hunt_skip = (uint16_t)(3U +
+					((bus.hunt_b1 & 0x01U) ? SERIAL_CRC_LEN
+							      : 0U));
+				bus.hunt_state = 0;
+			} else {
+				bus.hunt_state = 0;
+			}
+			break;
+		default:
+			bus.hunt_state = 0;
+			break;
+		}
+	}
+}
+
+static void bus_hunt_work_fn(struct k_work *work)
+{
+	ARG_UNUSED(work);
+
+	if (!bus.hunt) {
+		return;
+	}
+	if (k_uptime_get() >= bus.hunt_deadline) {
+		bus.hunt = false;
+		bus.hunt_state = 0;
+		bus.hunt_skip = 0;
+		bus.invalid_streak = 0;
+		LOG_ERR("PI hunt timed out; RX stream still desynchronized");
+		return;
+	}
+	bus_send_pi_query();
+	k_work_schedule(&bus.hunt_work, K_MSEC(BUS_HUNT_RETRY_MS));
+}
+
+static void bus_arm_hunt(void)
+{
+	LOG_WRN("RX stream desync suspected (%u invalid frames); "
+		"arming PROTOCOL_INFO hunt", bus.invalid_streak);
+	bus.hunt = true;
+	bus.hunt_state = 0;
+	bus.hunt_skip = 0;
+	bus.hunt_deadline = k_uptime_get() + BUS_HUNT_DEADLINE_MS;
+	bus_send_pi_query();
+	k_work_schedule(&bus.hunt_work, K_MSEC(BUS_HUNT_RETRY_MS));
+}
+
 /*
  * UART RX interrupt callback. Reads header bytes (4) one at a time from the
  * FIFO and advances the parse state machine, then drains the payload (and
@@ -193,6 +323,12 @@ static void bus_rx_isr(const struct device *dev, void *user_data)
 
 	key = k_spin_lock(&bus.rx_lock);
 
+
+	if (bus.hunt) {
+		bus_hunt_scan(dev);
+		k_spin_unlock(&bus.rx_lock, key);
+		return;
+	}
 	while (bus.state != PARSING_STATE_DATA) {
 		if (uart_fifo_read(dev, &b, 1) != 1) {
 			break;
@@ -405,7 +541,12 @@ static void bus_rx_work(struct k_work *work)
 		if (bus_validate_rx(&hdr) != 0) {
 			LOG_ERR("Dropping invalid frame (type %u len %u)",
 				hdr.type, hdr.length);
+			if (++bus.invalid_streak >= BUS_HUNT_STREAK &&
+			    !bus.hunt) {
+				bus_arm_hunt();
+			}
 		} else if (hdr.crc != 0U) {
+			bus.invalid_streak = 0;
 			/* Verify the CRC32C trailer when requested. A
 			 * mismatch drops the frame without dispatching or
 			 * acknowledging it. */
@@ -427,6 +568,7 @@ static void bus_rx_work(struct k_work *work)
 				bus_rx_dispatch(hdr, slot->buf, length);
 			}
 		} else {
+			bus.invalid_streak = 0;
 			bus_rx_dispatch(hdr, slot->buf, length);
 		}
 
@@ -518,6 +660,11 @@ int bus_open(void)
 	bus.rx_seq = 0;
 	bus.tx_seq = 0;
 	k_work_init(&bus.rx_work, bus_rx_work);
+	k_work_init_delayable(&bus.hunt_work, bus_hunt_work_fn);
+	bus.hunt = false;
+	bus.hunt_state = 0;
+	bus.hunt_skip = 0;
+	bus.invalid_streak = 0;
 	/* rx_sem / tx_mutex are statically initialized. */
 
 	uart_irq_callback_user_data_set(bus.uart, bus_rx_isr, NULL);
@@ -568,7 +715,15 @@ int bus_send(int type, const uint8_t *payload, size_t len)
 
 	struct bus_header hdr = {
 		.type = (enum SerialType)type,
-		.no_ack = false,
+		/* no_ack: the device's ACK of a host frame is sent by its
+		 * serial RX thread; if the host drain stalls (TX ring
+		 * backpressure, ADR 0011) that ACK blocks the RX thread,
+		 * the device RX ring overflows and host->device bytes are
+		 * lost, desyncing the device parser. The host never waits
+		 * for these ACKs (data is fire-and-forget; requests wait
+		 * for the response frame), and device error ACKs are sent
+		 * unconditionally, so suppress them. */
+		.no_ack = true,
 		.host = false,
 		.error = 0,
 		.reserved = 0,
@@ -603,7 +758,10 @@ int bus_request(int type, const uint8_t *req, size_t req_len,
 	while (true) {
 		struct bus_header hdr = {
 			.type = (enum SerialType)type,
-			.no_ack = false,
+			/* no_ack: see bus_send() — suppress the device's
+			 * RX-thread ACK, which can block under TX
+			 * backpressure and lose host->device bytes. */
+			.no_ack = true,
 			.host = false,
 			.error = 0,
 			.reserved = 0,

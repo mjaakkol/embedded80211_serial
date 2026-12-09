@@ -24,8 +24,18 @@
     cdc_serial_uart: cdc_acm_uart1 {
         compatible = "zephyr,cdc-acm-uart";
         label = "CDC_ACM_0";
-        tx-fifo-size = <4096>;
+        /* 32 KiB: absorb host-drain bursts so the forwarding thread is
+         * not stopped by flow-control backpressure on every burst (which
+         * throttled device->host throughput and dropped the TCP FIN that
+         * ends an RX session). */
+        tx-fifo-size = <32768>;
         rx-fifo-size = <4096>;
+        /* The cdc_acm poll_out path discards bytes when the TX ring is
+         * full unless flow control is enabled; with hw-flow-control the
+         * writer blocks (k_msleep retry) instead, so a slow host IN drain
+         * applies backpressure rather than silently corrupting the frame
+         * stream (which desyncs both parsers and wedges the link). */
+        hw-flow-control;
     };
 };
 /* Forward the nRF7002 Wi-Fi PTA (coexistence) pins to the network core.

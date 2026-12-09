@@ -207,6 +207,13 @@ def pump_tx(pty_fd: int, board_fd: int, stop: threading.Event) -> None:
 def pump_rx(board_fd: int, pty_fd: int, stop: threading.Event) -> None:
     """Read board port bytes, write to the PTY (→ Renode PL011)."""
     rx_debug = open("/tmp/e80211-rx-debug.log", "wb")
+    # Opt-in arrival trace: one "monotonic_ns len" line per board read, so
+    # burst deliveries can be correlated with guest-side log timestamps.
+    trace = None
+    if os.environ.get("E80211_TUNNEL_TRACE"):
+        trace = open("/tmp/e80211-tunnel-trace.log", "a")
+        trace.write(f"# run start {time.monotonic_ns()}\n")
+        trace.flush()
     total_rx = 0
     while not stop.is_set():
         r, _, _ = select.select([board_fd], [], [], 0.05)
@@ -229,6 +236,9 @@ def pump_rx(board_fd: int, pty_fd: int, stop: threading.Event) -> None:
             continue
         data = b"".join(chunks)
         total_rx += len(data)
+        if trace is not None:
+            trace.write(f"{time.monotonic_ns()} {len(data)}\n")
+            trace.flush()
         rx_debug.write(data)
         rx_debug.flush()
         # Write directly to the PTY — no per-byte monitor round-trip.

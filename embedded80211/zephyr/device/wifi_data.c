@@ -76,6 +76,18 @@ static void wifi_rx_forward_thread_fn(void *p1, void *p2, void *p3)
         return;
     }
 
+    /* Enlarge the receive buffer: when the host drain stalls the
+     * forwarding thread blocks on the device TX ring (flow control,
+     * ADR 0011) and inbound air RX frames queue here. The default
+     * buffer overflows on the first burst and drops frames — including
+     * the TCP FIN that ends an RX session, leaving the guest's zperf
+     * receiver waiting forever (no ZPERF_SESSION_FINISHED). */
+    {
+        int rcvbuf = 32768;
+        zsock_setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &rcvbuf,
+                         sizeof(rcvbuf));
+    }
+
     dst.sll_family = NET_AF_PACKET;
     dst.sll_ifindex = net_if_get_by_iface(wifi_iface);
 
@@ -122,12 +134,21 @@ static void wifi_rx_forward_thread_fn(void *p1, void *p2, void *p3)
         /*
          * Filter frames for the host:
          * - EAPOL (0x888E): wpa_supp needs them locally; do not forward.
+         * - Multicast (SSDP/mDNS/IGMP — e.g. periodic Sonos UpNP
+         *   notifications): the host consumes none of it, and the large
+         *   periodic bursts overflow the device CDC-ACM TX ring under
+         *   load, corrupting the bus stream (ADR 0012). Do not forward.
          * - Broadcast non-ARP/IP: beacons, DTIM, etc. — the host does
          *   not need them and they flood the host's small net_buf pool.
          *   Forward only unicast frames and broadcast ARP/IP (DHCP
          *   offers are IP).
          */
         if (ethertype == NET_ETH_PTYPE_EAPOL) {
+            continue;
+        }
+
+        if ((eth->dst.addr[0] & 0x01U) &&
+            !net_eth_is_addr_broadcast(&eth->dst)) {
             continue;
         }
 
@@ -252,8 +273,12 @@ void wifi_data_message_complete(size_t len)
         message_length = 64;
     }
 
+    /* K_NO_WAIT: a K_FOREVER alloc here blocks the serial RX thread
+     * permanently when the Wi-Fi TX path backs up (air congestion under
+     * load), wedging the whole link. Fail fast and drop the frame
+     * instead; the host's transport retransmits. */
     struct net_pkt *pkt = net_pkt_alloc_with_buffer(iface, message_length - 14,
-                                                    AF_UNSPEC, 0, K_FOREVER);
+                                                    AF_UNSPEC, 0, K_NO_WAIT);
     if (pkt == NULL) {
         LOG_ERR("Failed to alloc pkt buffer of size %zu", message_length);
         message_length = 0;

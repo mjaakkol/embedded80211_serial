@@ -259,12 +259,12 @@ impl Device for SerialEthDevice {
         match self.session.read_frame(deadline) {
             Ok(frame) if is_wifi_data_frame(&frame) => {
                 /* Detect device debug frame: [0xDEADBEEF LE][l2_rc i32 LE] */
-                if frame.payload.len() == 8
-                    && frame.payload[..4] == [0xEF, 0xBE, 0xAD, 0xDE]
-                {
+                if frame.payload.len() == 8 && frame.payload[..4] == [0xEF, 0xBE, 0xAD, 0xDE] {
                     let rc = i32::from_le_bytes([
-                        frame.payload[4], frame.payload[5],
-                        frame.payload[6], frame.payload[7],
+                        frame.payload[4],
+                        frame.payload[5],
+                        frame.payload[6],
+                        frame.payload[7],
                     ]);
                     net_debug(&format!("  L2 send rc={rc}"));
                     return None;

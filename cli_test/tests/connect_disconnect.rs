@@ -29,7 +29,10 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Timeout for the interface to reach the expected carrier state.
 const CARRIER_TIMEOUT: Duration = Duration::from_secs(30);
 const CARRIER_POLL_INTERVAL: Duration = Duration::from_millis(1000);
-const CONNECT_TIMEOUT_MS: u32 = 10000;
+/// Device-side connect timeout. A cold SAE connect includes a full scan
+/// (~10 s) plus the SAE handshake, so 10 s aborts the connect before the
+/// association completes; 30 s matches CARRIER_TIMEOUT.
+const CONNECT_TIMEOUT_MS: u32 = 30000;
 const IFACE_INDEX: u32 = 0;
 
 fn env_var(key: &str, default: &str) -> String {

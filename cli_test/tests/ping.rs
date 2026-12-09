@@ -24,7 +24,9 @@ use cli_test::protocol::{
 
 /// Timeout for a single request/response round trip.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
-const CONNECT_TIMEOUT_MS: u32 = 10000;
+/// Device-side connect timeout; a cold SAE connect (scan + handshake) can
+/// exceed 10 s, so give the device room to complete the association.
+const CONNECT_TIMEOUT_MS: u32 = 30000;
 const IFACE_INDEX: u32 = 0;
 
 fn env_var(key: &str, default: &str) -> String {
