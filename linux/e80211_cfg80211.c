@@ -6,6 +6,7 @@
  * cfg80211 BSS entries (minimal — no beacon/RSN IEs exist in the schema).
  */
 #include <net/cfg80211.h>
+#include <net/regulatory.h>
 #include <linux/nl80211.h>
 #include <linux/netdevice.h>
 #include <linux/etherdevice.h>
@@ -16,6 +17,8 @@
 #include <linux/errno.h>
 #include <linux/kernel.h>
 #include <linux/string.h>
+#include <linux/ctype.h>
+#include <linux/overflow.h>
 
 #include "e80211_cfg80211.h"
 #include "e80211_bus.h"
@@ -106,6 +109,14 @@ struct e80211_cfg80211 {
 	/* Connect state (guarded by lock). */
 	bool			connect_pending;
 	u8			connect_bssid[6];
+	s32			connect_status;	/* latest ConnectResultEvent status */
+	struct work_struct	connect_worker;	/* BSSID readback + completion */
+	bool			link_connected;	/* success connect_result reported */
+	/* Regulatory readback (M4 settings, ADR 0005 D12). regd is the
+	 * driver-owned original handed to wiphy_apply_custom_regulatory
+	 * (cfg80211 keeps its own copy); freed at unregister. */
+	struct ieee80211_regdomain *regd;
+	char reg_country[3];		/* firmware's current alpha-2 */
 	/* Data-path TX: bounded queue drained by tx_worker (bus_send sleeps). */
 	struct sk_buff_head	tx_queue;
 	struct work_struct	tx_worker;
@@ -220,23 +231,65 @@ static void e80211_scan_timeout_fn(struct work_struct *work)
 	e80211_scan_complete(cfg, true, NULL);
 }
 
-/* Complete a pending connect: ConnectResultEvent.status is a Zephyr errno;
- * cfg80211 wants a WLAN status code (0 = success, else unspecified failure). */
-static void e80211_connect_complete(struct e80211_cfg80211 *cfg, s32 status)
+/* Defined below with the other response filters. */
+static int e80211_req_id_filter(const u8 *payload, size_t len, void *user);
+
+/* Complete a pending connect. ConnectResultEvent.status is a Zephyr errno;
+ * cfg80211 wants a WLAN status code (0 = success, else unspecified failure).
+ * The event carries no BSSID, so on success the associated BSSID is read
+ * back with GET_IFACE_STATUS before cfg80211_connect_result: a zero or
+ * wrong BSSID makes cfg80211 miss the scan-cached BSS and bail out with
+ * WARN_ON(bss_not_found), leaving wdev->connected false even though the
+ * firmware associated. This runs in a worker because the query's response
+ * is delivered by the same bus RX worker that dispatched the event. */
+static void e80211_connect_worker(struct work_struct *work)
 {
-	u8 bssid[6];
+	struct e80211_cfg80211 *cfg = container_of(work,
+				struct e80211_cfg80211, connect_worker);
+	struct e80211_iface_status st;
+	struct e80211_wifi_response wr;
+	u8 req[16], resp[192], bssid[6];
+	size_t req_len, resp_len;
 	u16 wstatus;
+	bool pending;
+	int rc;
 
 	mutex_lock(&cfg->lock);
-	if (!cfg->connect_pending) {
-		mutex_unlock(&cfg->lock);
-		return;
-	}
-	cfg->connect_pending = false;
+	pending = cfg->connect_pending;
+	wstatus = cfg->connect_status ? 1 : 0;
 	memcpy(bssid, cfg->connect_bssid, 6);
+	cfg->connect_pending = false;
 	mutex_unlock(&cfg->lock);
+	if (!pending)
+		return;
 
-	wstatus = (status == 0) ? 0 : 1;
+	if (wstatus == 0) {
+		resp_len = sizeof(resp);
+		rc = e80211_req_get_iface_status(req, sizeof(req), &req_len,
+						cfg->peer_ifindex);
+		if (rc == 0)
+			rc = e80211_bus_request(cfg->bus, E80211_WIFI_MGMT,
+						req, req_len, resp, &resp_len,
+						2000, e80211_req_id_filter,
+						(void *)(uintptr_t)
+						E80211_REQ_GET_IFACE_STATUS);
+		if (rc == 0 &&
+		    e80211_decode_wifi_response(resp, resp_len, &wr) == 0 &&
+		    wr.iface_status_payload &&
+		    e80211_decode_iface_status(wr.iface_status_payload,
+					       wr.iface_status_payload_len,
+					       &st) == 0 &&
+		    st.bssid_present)
+			memcpy(bssid, st.bssid, 6);
+		else
+			pr_warn("e80211: iface-status BSSID readback failed; completing with the request BSSID\n");
+	}
+
+	if (wstatus == 0) {
+		mutex_lock(&cfg->lock);
+		cfg->link_connected = true;
+		mutex_unlock(&cfg->lock);
+	}
 	cfg80211_connect_result(cfg->ndev, bssid, NULL, 0, NULL, 0, wstatus,
 				GFP_KERNEL);
 	if (wstatus == 0)
@@ -251,17 +304,37 @@ static void e80211_mgmt_event(const u8 *payload, size_t len, void *user)
 	struct e80211_connect_result cr;
 	struct e80211_disconnect_result dr;
 
-	/* Connect result completes the association. */
+	/* Connect result: record the status and let the worker complete the
+	 * association -- it reads the BSSID back (see connect_worker). */
 	if (e80211_decode_connect_result(payload, len, &cr) == 0 &&
 	    cr.present) {
-		e80211_connect_complete(cfg, cr.status);
+		mutex_lock(&cfg->lock);
+		if (cfg->connect_pending)
+			cfg->connect_status = cr.status;
+		mutex_unlock(&cfg->lock);
+		schedule_work(&cfg->connect_worker);
 		return;
 	}
-	/* Disconnect result (local request or link loss). */
+	/* Disconnect result (local request or link loss). Only forward when
+	 * a connect was actually reported: the firmware tears down a stale
+	 * association when a new connect arrives, and forwarding that event
+	 * would clear cfg80211's in-progress connect state (u.client.ssid_len
+	 * via __cfg80211_disconnected) and break the BSS lookup inside
+	 * __cfg80211_connect_result (bss_not_found WARN + no wdev->connected).
+	 */
 	if (e80211_decode_disconnect_result(payload, len, &dr) == 0 &&
 	    dr.present) {
 		u16 reason = dr.reason_code_present ? (u16)dr.reason_code : 3;
+		bool forward;
 
+		mutex_lock(&cfg->lock);
+		forward = cfg->link_connected;
+		cfg->link_connected = false;
+		mutex_unlock(&cfg->lock);
+		if (!forward) {
+			pr_debug("e80211: disconnect event ignored (no reported link)\n");
+			return;
+		}
 		netif_carrier_off(cfg->ndev);
 		cfg80211_disconnected(cfg->ndev, reason, NULL, 0,
 				      dr.initiated_by_user, GFP_KERNEL);
@@ -499,6 +572,205 @@ static const struct cfg80211_ops e80211_cfg80211_ops = {
 	.set_power_mgmt	= e80211_cfg80211_set_power_mgmt,
 };
 
+/* ---- Regulatory domain (M4 settings, ADR 0005 D12) ---------------- */
+
+/* Map the firmware's WifiRegDomain onto an ieee80211_regdomain. D12: the
+ * passive and DFS flags pass through (RRF_NO_IR_ALL / RRF_DFS map to the
+ * cfg80211 NO_IR / RADAR channel flags); CAC stays with the firmware,
+ * which owns radar detection, so dfs_cac_ms remains 0. Each supported
+ * channel becomes one 20 MHz rule spanning center +-10 MHz; adjacent
+ * rules touch or overlap and cfg80211 merges contiguous ranges when it
+ * derives the usable bandwidth. Channels the firmware does not list as
+ * supported get no rule: under a custom regdomain cfg80211 disables them,
+ * mirroring the firmware's view. Returns a kmalloc'd regdomain (the
+ * driver keeps ownership; cfg80211 copies it) or ERR_PTR on failure. */
+static struct ieee80211_regdomain *
+e80211_build_regdomain(const struct e80211_reg_domain *rd)
+{
+	struct ieee80211_regdomain *out;
+	const struct e80211_reg_chan_info *ci;
+	u32 n_rules = 0, i;
+
+	for (i = 0; i < rd->n_channels; i++) {
+		ci = &rd->channels[i];
+		if (ci->supported && ci->center_freq_mhz >= 2400 &&
+		    ci->center_freq_mhz <= 5925)
+			n_rules++;
+	}
+	if (!n_rules)
+		return ERR_PTR(-EINVAL);
+
+	out = kzalloc(struct_size(out, reg_rules, n_rules), GFP_KERNEL);
+	if (!out)
+		return ERR_PTR(-ENOMEM);
+
+	out->alpha2[0] = rd->country_code[0];
+	out->alpha2[1] = rd->country_code[1];
+	out->alpha2[2] = '\0';
+	out->dfs_region = NL80211_DFS_UNSET;	/* schema has no dfs_region */
+	out->n_reg_rules = n_rules;
+
+	n_rules = 0;
+	for (i = 0; i < rd->n_channels; i++) {
+		struct ieee80211_reg_rule *rule;
+		u32 flags = 0;
+
+		ci = &rd->channels[i];
+		if (!ci->supported || ci->center_freq_mhz < 2400 ||
+		    ci->center_freq_mhz > 5925)
+			continue;
+		rule = &out->reg_rules[n_rules++];
+		rule->freq_range.start_freq_khz =
+			MHZ_TO_KHZ(ci->center_freq_mhz - 10);
+		rule->freq_range.end_freq_khz =
+			MHZ_TO_KHZ(ci->center_freq_mhz + 10);
+		rule->freq_range.max_bandwidth_khz = MHZ_TO_KHZ(20);
+		rule->power_rule.max_antenna_gain = 0;
+		rule->power_rule.max_eirp = DBM_TO_MBM(ci->max_power_dbm);
+		if (ci->passive_only)
+			flags |= NL80211_RRF_NO_IR_ALL;
+		if (ci->dfs)
+			flags |= NL80211_RRF_DFS;
+		rule->flags = flags;
+		rule->dfs_cac_ms = 0;		/* firmware owns radar/CAC */
+		rule->has_wmm = false;
+	}
+	return out;
+}
+
+/* Regulatory readback: query the firmware's domain once during
+ * registration and apply it as the wiphy's custom regdomain. Best effort:
+ * a firmware that does not answer keeps the default regdomain and logs --
+ * station registration must not depend on it (cf. the recorded
+ * GET_WIFI_VERSION primitive gap). Wire data is untrusted: the country
+ * code and the channel list are validated before anything reaches
+ * cfg80211. */
+static void e80211_reg_readback(struct e80211_cfg80211 *cfg)
+{
+	struct e80211_reg_domain *rd;
+	struct ieee80211_regdomain *regd;
+	struct e80211_wifi_response wr;
+	u8 req[16], *resp;
+	size_t req_len, resp_len;
+	int rc;
+
+	rd = kzalloc(sizeof(*rd), GFP_KERNEL);
+	resp = kmalloc(1024, GFP_KERNEL);
+	if (!rd || !resp) {
+		rc = -ENOMEM;
+		goto out;
+	}
+
+	if (e80211_req_get_reg_domain(req, sizeof(req), &req_len,
+				      cfg->peer_ifindex) != 0) {
+		rc = -EIO;
+		goto out;
+	}
+	resp_len = 1024;
+	rc = e80211_bus_request(cfg->bus, E80211_WIFI_MGMT, req, req_len,
+				resp, &resp_len, 5000, e80211_req_id_filter,
+				(void *)(uintptr_t)E80211_REQ_GET_REG_DOMAIN);
+	if (rc)
+		goto out;
+
+	if (e80211_decode_wifi_response(resp, resp_len, &wr) ||
+	    !wr.reg_domain_payload) {
+		rc = -EINVAL;
+		goto out;
+	}
+	rc = e80211_decode_reg_domain(wr.reg_domain_payload,
+				      wr.reg_domain_payload_len, rd);
+	if (rc)
+		goto out;
+	if (!rd->n_channels ||
+	    !isalpha((unsigned char)rd->country_code[0]) ||
+	    !isalpha((unsigned char)rd->country_code[1])) {
+		rc = -EINVAL;
+		goto out;
+	}
+
+	regd = e80211_build_regdomain(rd);
+	if (IS_ERR(regd)) {
+		rc = PTR_ERR(regd);
+		goto out;
+	}
+
+	cfg->regd = regd;
+	memcpy(cfg->reg_country, rd->country_code, 3);
+	wiphy_apply_custom_regulatory(cfg->wiphy, regd);
+	pr_info("e80211: regulatory readback: country %c%c, %u channel entries reported\n",
+		cfg->reg_country[0], cfg->reg_country[1], rd->n_channels);
+out:
+	kfree(rd);
+	kfree(resp);
+	if (rc)
+		pr_warn("e80211: regulatory readback failed (%d); default regdomain stays\n",
+			rc);
+}
+
+/* cfg80211 regulatory notification (user `iw reg set`, country-IE path).
+ * cfg80211 has already intersected the request with its own regulatory
+ * database; the firmware owns the radio-level domain and confirms an
+ * applied change with a follow-up GET of its own, so forward the
+ * permitted change and report the firmware's verdict. A custom-regdomain
+ * driver may be notified with request == NULL (see the wiphy
+ * reg_notifier docs); there is nothing to forward then. */
+static void e80211_reg_notifier(struct wiphy *wiphy,
+				struct regulatory_request *request)
+{
+	struct e80211_cfg80211 *cfg = wiphy_priv(wiphy);
+	struct e80211_wifi_response wr;
+	u8 req[48], resp[96];
+	size_t req_len, resp_len;
+	char alpha2[3];
+	int rc;
+
+	if (!request)
+		return;
+	if (!isalpha((unsigned char)request->alpha2[0]) ||
+	    !isalpha((unsigned char)request->alpha2[1]) ||
+	    request->alpha2[2] != '\0')
+		return;
+
+	alpha2[0] = (char)toupper((unsigned char)request->alpha2[0]);
+	alpha2[1] = (char)toupper((unsigned char)request->alpha2[1]);
+	alpha2[2] = '\0';
+
+	/* The firmware already reports this country: nothing to forward. */
+	if (cfg->reg_country[0] == alpha2[0] &&
+	    cfg->reg_country[1] == alpha2[1])
+		return;
+
+	if (e80211_req_set_reg_domain(req, sizeof(req), &req_len,
+				      cfg->peer_ifindex,
+				      (const u8 *)alpha2, 0) != 0) {
+		pr_warn("e80211: SET_REG_DOMAIN encode failed\n");
+		return;
+	}
+	/* The firmware confirms via a follow-up GET; allow its slow path. */
+	resp_len = sizeof(resp);
+	rc = e80211_bus_request(cfg->bus, E80211_WIFI_MGMT, req, req_len,
+				resp, &resp_len, 15000, e80211_req_id_filter,
+				(void *)(uintptr_t)E80211_REQ_SET_REG_DOMAIN);
+	if (rc) {
+		pr_warn("e80211: SET_REG_DOMAIN %s request failed (%d)\n",
+			alpha2, rc);
+		return;
+	}
+	if (e80211_decode_wifi_response(resp, resp_len, &wr) == 0 &&
+	    wr.status_present && wr.status_success) {
+		mutex_lock(&cfg->lock);
+		memcpy(cfg->reg_country, alpha2, 3);
+		mutex_unlock(&cfg->lock);
+		pr_info("e80211: regulatory domain %s confirmed by firmware\n",
+			alpha2);
+	} else {
+		pr_warn("e80211: firmware rejected regdomain %s (err %d)\n",
+			alpha2,
+			wr.status_present ? wr.status_error_code : 0);
+	}
+}
+
 /* ---- Data path (M4): WIFI_DATA TX queue + RX to netdev ---- */
 
 #define E80211_TX_QMAX		64	/* bounded TX queue depth (skbs) */
@@ -632,11 +904,19 @@ struct e80211_cfg80211 *e80211_cfg80211_register(struct e80211_bus *bus,
 	INIT_DELAYED_WORK(&cfg->scan_timeout, e80211_scan_timeout_fn);
 	skb_queue_head_init(&cfg->tx_queue);
 	INIT_WORK(&cfg->tx_worker, e80211_tx_worker);
+	INIT_WORK(&cfg->connect_worker, e80211_connect_worker);
 
 	wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION);
 	wiphy->bands[NL80211_BAND_2GHZ] = &e80211_band_2g;
 	wiphy->bands[NL80211_BAND_5GHZ] = &e80211_band_5g;
 	wiphy->max_scan_ssids = 1;
+
+	/* Regulatory must be in place before registration: the custom
+	 * regdomain has to precede wiphy_register, and cfg80211 starts
+	 * delivering regulatory hints immediately afterwards. */
+	wiphy->regulatory_flags |= REGULATORY_CUSTOM_REG;
+	wiphy->reg_notifier = e80211_reg_notifier;
+	e80211_reg_readback(cfg);
 
 	rc = wiphy_register(wiphy);
 	if (rc < 0) {
@@ -710,6 +990,7 @@ void e80211_cfg80211_unregister(struct e80211_cfg80211 *cfg)
 	cancel_delayed_work_sync(&cfg->scan_timeout);
 	e80211_scan_complete(cfg, true, NULL);
 	cancel_work_sync(&cfg->tx_worker);
+	cancel_work_sync(&cfg->connect_worker);
 	skb_queue_purge(&cfg->tx_queue);
 
 	if (ndev) {
@@ -720,6 +1001,10 @@ void e80211_cfg80211_unregister(struct e80211_cfg80211 *cfg)
 	}
 	if (wiphy) {
 		wiphy_unregister(wiphy);
+		/* cfg80211 copied the custom regdomain at registration;
+		 * the driver-owned original is freed here. */
+		kfree(cfg->regd);
+		cfg->regd = NULL;
 		wiphy_free(wiphy);
 	}
 	mutex_destroy(&cfg->lock);

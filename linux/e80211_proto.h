@@ -101,6 +101,16 @@ struct e80211_wifi_response {
 	u32	proto_major;
 	u32	proto_minor;
 	int	proto_version_present;
+	/* GetRegulatoryDomainResponse (get_reg_domain_resp): the inner
+	 * message bytes point into `data` (caller-owned); decode them with
+	 * e80211_decode_reg_domain(). */
+	const u8	*reg_domain_payload;
+	size_t		reg_domain_payload_len;
+	/* GetInterfaceStatusResponse (get_iface_status_resp): the inner
+	 * message bytes point into `data`; decode them with
+	 * e80211_decode_iface_status(). */
+	const u8	*iface_status_payload;
+	size_t		iface_status_payload_len;
 };
 
 /* network_interface.proto NetworkInterface (fields the driver consumes). */
@@ -229,4 +239,57 @@ int e80211_decode_disconnect_result(const u8 *data, size_t len,
 
 int e80211_req_set_ps_config(u8 *buf, size_t cap, size_t *out_len,
 			     u32 iface_index, int enabled, u32 timeout_ms);
+
+/* ---- Regulatory domain (M4 settings) --------------------------------
+ * wifi.proto WifiRegDomain / WifiRegChanInfo; request IDs
+ * SET_REG_DOMAIN(10) / GET_REG_DOMAIN(11). .options: country_code
+ * fixed_length:2, channel_info max_count:64. The firmware fills
+ * channel_info from its active regulatory domain: per-channel center
+ * frequency (MHz), max power (dBm) and supported / passive_only / dfs
+ * flags. */
+#define E80211_REG_COUNTRY_LEN	2u
+#define E80211_REG_CHANNEL_MAX	64u
+
+struct e80211_reg_chan_info {
+	u32	center_freq_mhz;
+	u32	max_power_dbm;
+	int	supported;
+	int	passive_only;
+	int	dfs;
+};
+
+struct e80211_reg_domain {
+	char	country_code[3];	/* NUL-terminated alpha-2 */
+	int	force_update;
+	u32	n_channels;		/* clamped to E80211_REG_CHANNEL_MAX */
+	struct e80211_reg_chan_info channels[E80211_REG_CHANNEL_MAX];
+};
+
+int e80211_req_get_reg_domain(u8 *buf, size_t cap, size_t *out_len,
+			      u32 iface_index);
+int e80211_req_set_reg_domain(u8 *buf, size_t cap, size_t *out_len,
+			      u32 iface_index,
+			      const u8 alpha2[E80211_REG_COUNTRY_LEN],
+			      int force);
+int e80211_decode_reg_domain(const u8 *data, size_t len,
+			     struct e80211_reg_domain *out);
+
+/* ---- Interface status (M4 join readback) ----------------------------
+ * wifi.proto GetInterfaceStatusRequest -> NET_REQUEST_WIFI_IFACE_STATUS
+ * (id 12). The ConnectResultEvent carries only a status; the associated
+ * BSSID is read back with this request so the driver can complete the
+ * cfg80211 connect with a BSS the scan cache actually holds. */
+struct e80211_iface_status {
+	u32	state;		/* WifiInterfaceState (7 = CONNECTED) */
+	int	bssid_present;
+	u8	bssid[6];
+	u32	channel;
+	int	rssi_present;
+	s32	rssi;
+};
+
+int e80211_req_get_iface_status(u8 *buf, size_t cap, size_t *out_len,
+				u32 iface_index);
+int e80211_decode_iface_status(const u8 *data, size_t len,
+			       struct e80211_iface_status *out);
 #endif /* E80211_PROTO_H */

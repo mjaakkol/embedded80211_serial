@@ -224,6 +224,22 @@ int e80211_decode_wifi_response(const u8 *data, size_t len,
 			}
 			break;
 		}
+		case E80211_WRESP_GET_REG: {	/* GetRegulatoryDomainResponse */
+			if (pb_rbytes(&r, &d, &n))
+				return -1;
+			out->payload_field = field;
+			out->reg_domain_payload = d;
+			out->reg_domain_payload_len = n;
+			break;
+		}
+		case E80211_WRESP_GET_IFACE_STATUS: { /* GetInterfaceStatusResponse */
+			if (pb_rbytes(&r, &d, &n))
+				return -1;
+			out->payload_field = field;
+			out->iface_status_payload = d;
+			out->iface_status_payload_len = n;
+			break;
+		}
 		default:
 			if (pb_rskip(&r, wire))
 				return -1;
@@ -773,4 +789,295 @@ int e80211_req_set_ps_config(u8 *buf, size_t cap, size_t *out_len,
 		return rc;
 	*out_len = w.len;
 	return w.overflow ? -1 : 0;
+}
+
+/* ---- Regulatory domain (M4 settings) ------------------------------- */
+
+int e80211_req_get_reg_domain(u8 *buf, size_t cap, size_t *out_len,
+			      u32 iface_index)
+{
+	u8 req[8];
+	struct pb_writer rw, w;
+	int rc;
+
+	/* GetRegulatoryDomainRequest{iface_index=1}. */
+	pb_winit(&rw, req, sizeof(req));
+	rc = pb_wfield_u32(&rw, 1, iface_index);
+	if (rc)
+		return rc;
+
+	/* WifiMgmtRequest{request_id=GET_REG_DOMAIN(11),
+	 * get_reg_domain_req=11}. */
+	pb_winit(&w, buf, cap);
+	rc = pb_wfield_varint(&w, 1, E80211_REQ_GET_REG_DOMAIN);
+	if (rc)
+		return rc;
+	rc = pb_wfield_len(&w, E80211_WREQ_GET_REG, req, rw.len);
+	if (rc)
+		return rc;
+	*out_len = w.len;
+	return w.overflow ? -1 : 0;
+}
+
+int e80211_req_set_reg_domain(u8 *buf, size_t cap, size_t *out_len,
+			      u32 iface_index,
+			      const u8 alpha2[E80211_REG_COUNTRY_LEN],
+			      int force)
+{
+	u8 rd[8], req[24];
+	struct pb_writer dw, rw, w;
+	int rc;
+
+	/* WifiRegDomain{country_code=1 (fixed 2 bytes), force_update=2};
+	 * proto3 elides the false bool. */
+	pb_winit(&dw, rd, sizeof(rd));
+	rc = pb_wfield_len(&dw, 1, alpha2, E80211_REG_COUNTRY_LEN);
+	if (rc)
+		return rc;
+	if (force) {
+		rc = pb_wfield_varint(&dw, 2, 1);
+		if (rc)
+			return rc;
+	}
+
+	/* SetRegulatoryDomainRequest{iface_index=1, reg_domain=2}. */
+	pb_winit(&rw, req, sizeof(req));
+	rc = pb_wfield_u32(&rw, 1, iface_index);
+	if (rc)
+		return rc;
+	rc = pb_wfield_len(&rw, 2, rd, dw.len);
+	if (rc)
+		return rc;
+
+	/* WifiMgmtRequest{request_id=SET_REG_DOMAIN(10),
+	 * set_reg_domain_req=10}. */
+	pb_winit(&w, buf, cap);
+	rc = pb_wfield_varint(&w, 1, E80211_REQ_SET_REG_DOMAIN);
+	if (rc)
+		return rc;
+	rc = pb_wfield_len(&w, E80211_WREQ_SET_REG, req, rw.len);
+	if (rc)
+		return rc;
+	*out_len = w.len;
+	return w.overflow ? -1 : 0;
+}
+
+static int decode_reg_chan_info(const u8 *d, size_t n,
+				struct e80211_reg_chan_info *ci)
+{
+	struct pb_reader r;
+	u32 field, wire;
+	u64 vv;
+
+	memset(ci, 0, sizeof(*ci));
+	pb_rinit(&r, d, n);
+	while (!pb_reof(&r)) {
+		if (pb_rtag(&r, &field, &wire))
+			return -1;
+		switch (field) {
+		case 1:
+			if (pb_rvarint(&r, &vv))
+				return -1;
+			ci->center_freq_mhz = (u32)vv;
+			break;
+		case 2:
+			if (pb_rvarint(&r, &vv))
+				return -1;
+			ci->max_power_dbm = (u32)vv;
+			break;
+		case 3:
+			if (pb_rvarint(&r, &vv))
+				return -1;
+			ci->supported = (vv != 0);
+			break;
+		case 4:
+			if (pb_rvarint(&r, &vv))
+				return -1;
+			ci->passive_only = (vv != 0);
+			break;
+		case 5:
+			if (pb_rvarint(&r, &vv))
+				return -1;
+			ci->dfs = (vv != 0);
+			break;
+		default:
+			if (pb_rskip(&r, wire))
+				return -1;
+			break;
+		}
+	}
+	return 0;
+}
+
+/* Parse a GetRegulatoryDomainResponse (the WifiMgmtResponse field-5
+ * payload) into a WifiRegDomain. country_code must be exactly the
+ * .options fixed_length:2; channel_info entries beyond the schema
+ * max_count are skipped, so a schema growth cannot overflow the decode. */
+int e80211_decode_reg_domain(const u8 *data, size_t len,
+			     struct e80211_reg_domain *out)
+{
+	struct pb_reader r;
+	u32 field, wire;
+	u64 vv;
+	const u8 *d;
+	size_t n;
+
+	memset(out, 0, sizeof(*out));
+	pb_rinit(&r, data, len);
+	while (!pb_reof(&r)) {
+		if (pb_rtag(&r, &field, &wire))
+			return -1;
+		switch (field) {
+		case 1: {			/* reg_domain */
+			struct pb_reader s;
+			u32 sf, sw;
+			const u8 *cd;
+			size_t cn;
+
+			if (wire != 2 || pb_rbytes(&r, &d, &n))
+				return -1;
+			pb_rinit(&s, d, n);
+			while (!pb_reof(&s)) {
+				if (pb_rtag(&s, &sf, &sw))
+					return -1;
+				switch (sf) {
+				case 1:		/* country_code */
+					if (pb_rbytes(&s, &cd, &cn))
+						return -1;
+					if (cn != E80211_REG_COUNTRY_LEN)
+						return -1;
+					out->country_code[0] = (char)cd[0];
+					out->country_code[1] = (char)cd[1];
+					out->country_code[2] = '\0';
+					break;
+				case 2:		/* force_update */
+					if (pb_rvarint(&s, &vv))
+						return -1;
+					out->force_update = (vv != 0);
+					break;
+				case 3: {		/* channel_info[] */
+					struct e80211_reg_chan_info ci;
+
+					if (pb_rbytes(&s, &cd, &cn))
+						return -1;
+					if (decode_reg_chan_info(cd, cn, &ci))
+						return -1;
+					if (out->n_channels <
+					    E80211_REG_CHANNEL_MAX)
+						out->channels[out->n_channels++] = ci;
+					break;
+				}
+				default:
+					if (pb_rskip(&s, sw))
+						return -1;
+					break;
+				}
+			}
+			break;
+		}
+		default:
+			if (pb_rskip(&r, wire))
+				return -1;
+			break;
+		}
+	}
+	return 0;
+}
+
+/* ---- Interface status (M4 join readback) --------------------------- */
+
+int e80211_req_get_iface_status(u8 *buf, size_t cap, size_t *out_len,
+				u32 iface_index)
+{
+	u8 req[8];
+	struct pb_writer rw, w;
+	int rc;
+
+	/* GetInterfaceStatusRequest{iface_index=1}. */
+	pb_winit(&rw, req, sizeof(req));
+	rc = pb_wfield_u32(&rw, 1, iface_index);
+	if (rc)
+		return rc;
+
+	/* WifiMgmtRequest{request_id=GET_IFACE_STATUS(12),
+	 * get_iface_status_req=12}. */
+	pb_winit(&w, buf, cap);
+	rc = pb_wfield_varint(&w, 1, E80211_REQ_GET_IFACE_STATUS);
+	if (rc)
+		return rc;
+	rc = pb_wfield_len(&w, E80211_WREQ_GET_IFACE_STATUS, req, rw.len);
+	if (rc)
+		return rc;
+	*out_len = w.len;
+	return w.overflow ? -1 : 0;
+}
+
+/* Parse a GetInterfaceStatusResponse (the WifiMgmtResponse field-6 payload)
+ * into the fields the driver consumes for connect completion. The ssid and
+ * the remaining descriptive fields are skipped. */
+int e80211_decode_iface_status(const u8 *data, size_t len,
+			       struct e80211_iface_status *out)
+{
+	struct pb_reader r;
+	u32 field, wire;
+	u64 vv;
+	const u8 *d;
+	size_t n;
+
+	memset(out, 0, sizeof(*out));
+	pb_rinit(&r, data, len);
+	while (!pb_reof(&r)) {
+		if (pb_rtag(&r, &field, &wire))
+			return -1;
+		switch (field) {
+		case 1: {			/* status (WifiInterfaceStatus) */
+			struct pb_reader s;
+			u32 sf, sw;
+
+			if (wire != 2 || pb_rbytes(&r, &d, &n))
+				return -1;
+			pb_rinit(&s, d, n);
+			while (!pb_reof(&s)) {
+				if (pb_rtag(&s, &sf, &sw))
+					return -1;
+				switch (sf) {
+				case 1:		/* state */
+					if (pb_rvarint(&s, &vv))
+						return -1;
+					out->state = (u32)vv;
+					break;
+				case 4:		/* bssid */
+					if (pb_rbytes(&s, &d, &n))
+						return -1;
+					if (n == 6) {
+						memcpy(out->bssid, d, 6);
+						out->bssid_present = 1;
+					}
+					break;
+				case 5:		/* channel */
+					if (pb_rvarint(&s, &vv))
+						return -1;
+					out->channel = (u32)vv;
+					break;
+				case 8:		/* rssi (int32) */
+					if (pb_rvarint(&s, &vv))
+						return -1;
+					out->rssi = (s32)vv;
+					out->rssi_present = 1;
+					break;
+				default:
+					if (pb_rskip(&s, sw))
+						return -1;
+					break;
+				}
+			}
+			break;
+		}
+		default:
+			if (pb_rskip(&r, wire))
+				return -1;
+			break;
+		}
+	}
+	return 0;
 }

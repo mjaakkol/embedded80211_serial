@@ -442,6 +442,237 @@ static void test_req_set_ps_config(void)
 	CHECK_BUF(buf, want, sizeof(want), "== PS config bytes");
 }
 
+static void test_req_get_reg_domain(void)
+{
+	u8 buf[16];
+	size_t len;
+	/* WifiMgmtRequest{request_id=GET_REG_DOMAIN(11),
+	 * get_reg_domain_req=11: GetRegulatoryDomainRequest{iface_index=1}} */
+	static const u8 want[6] = {
+		0x08, 0x0B,				/* request_id = 11 */
+		0x5A, 0x02,				/* get_reg_domain_req (f11) len 2 */
+		0x08, 0x01,				/*  iface_index = 1 */
+	};
+
+	CHECK_EQ(e80211_req_get_reg_domain(buf, sizeof(buf), &len, 1), 0,
+		 "enc");
+	CHECK_EQ(len, sizeof(want), "len 6");
+	CHECK_BUF(buf, want, sizeof(want), "== get reg domain bytes");
+}
+
+static void test_req_set_reg_domain(void)
+{
+	u8 buf[32];
+	size_t len;
+	static const u8 us[2] = { 'U', 'S' };
+	/* WifiMgmtRequest{request_id=SET_REG_DOMAIN(10),
+	 * set_reg_domain_req=10: SetRegulatoryDomainRequest{iface_index=1,
+	 * reg_domain=2: WifiRegDomain{country_code=1 "US"}}} == 12 bytes. */
+	static const u8 want[12] = {
+		0x08, 0x0A,				/* request_id = 10 */
+		0x52, 0x08,				/* set_reg_domain_req (f10) len 8 */
+		0x08, 0x01,				/*  iface_index = 1 */
+		0x12, 0x04,				/*  reg_domain (f2) len 4 */
+		0x0A, 0x02, 0x55, 0x53,		/*   country_code = "US" */
+	};
+
+	CHECK_EQ(e80211_req_set_reg_domain(buf, sizeof(buf), &len, 1, us, 0),
+		 0, "enc");
+	CHECK_EQ(len, sizeof(want), "len 12");
+	CHECK_BUF(buf, want, sizeof(want), "== set reg domain bytes");
+
+	/* force_update=1 appends WifiRegDomain.force_update (f2 varint). */
+	static const u8 want_force[14] = {
+		0x08, 0x0A,
+		0x52, 0x0A,
+		0x08, 0x01,
+		0x12, 0x06,
+		0x0A, 0x02, 0x55, 0x53,
+		0x10, 0x01,				/*  force_update = true */
+	};
+
+	CHECK_EQ(e80211_req_set_reg_domain(buf, sizeof(buf), &len, 1, us, 1),
+		 0, "enc force");
+	CHECK_EQ(len, sizeof(want_force), "len 14");
+	CHECK_BUF(buf, want_force, sizeof(want_force), "== force bytes");
+}
+
+static void test_roundtrip_reg_domain(void)
+{
+	u8 ci1[16], ci2[16], rd[96], gr[128], rbuf[160];
+	struct pb_writer c1, c2, dw, gw, rw;
+	struct e80211_wifi_response resp;
+	struct e80211_reg_domain dom;
+
+	/* WifiRegChanInfo{center=2412, power=20, supported=1} */
+	pb_winit(&c1, ci1, sizeof(ci1));
+	pb_wfield_u32(&c1, 1, 2412);
+	pb_wfield_u32(&c1, 2, 20);
+	pb_wfield_varint(&c1, 3, 1);
+	/* WifiRegChanInfo{center=5180, power=23, supported=1, dfs=1} */
+	pb_winit(&c2, ci2, sizeof(ci2));
+	pb_wfield_u32(&c2, 1, 5180);
+	pb_wfield_u32(&c2, 2, 23);
+	pb_wfield_varint(&c2, 3, 1);
+	pb_wfield_varint(&c2, 5, 1);
+
+	/* WifiRegDomain{country_code="DE", channel_info[2]}; the false
+	 * force_update is elided by proto3. */
+	pb_winit(&dw, rd, sizeof(rd));
+	pb_wfield_len(&dw, 1, (const u8 *)"DE", 2);
+	pb_wfield_len(&dw, 3, ci1, c1.len);
+	pb_wfield_len(&dw, 3, ci2, c2.len);
+
+	/* GetRegulatoryDomainResponse{reg_domain=1} inside
+	 * WifiMgmtResponse{request_id=11, get_reg_domain_resp=5}. */
+	pb_winit(&gw, gr, sizeof(gr));
+	pb_wfield_len(&gw, 1, rd, dw.len);
+	pb_winit(&rw, rbuf, sizeof(rbuf));
+	pb_wfield_varint(&rw, 1, 11);
+	pb_wfield_len(&rw, E80211_WRESP_GET_REG, gr, gw.len);
+
+	CHECK_EQ(e80211_decode_wifi_response(rbuf, rw.len, &resp), 0,
+		 "envelope");
+	CHECK_EQ(resp.payload_field, E80211_WRESP_GET_REG, "field 5");
+	CHECK(resp.reg_domain_payload != NULL, "payload captured");
+	CHECK_EQ(e80211_decode_reg_domain(resp.reg_domain_payload,
+					  resp.reg_domain_payload_len,
+					  &dom), 0, "decode");
+	CHECK_EQ(strcmp(dom.country_code, "DE"), 0, "country DE");
+	CHECK_EQ(dom.n_channels, 2, "2 channels");
+	CHECK_EQ(dom.channels[0].center_freq_mhz, 2412, "ch0 freq");
+	CHECK_EQ(dom.channels[0].max_power_dbm, 20, "ch0 power");
+	CHECK(dom.channels[0].supported, "ch0 supported");
+	CHECK(!dom.channels[0].dfs, "ch0 no dfs");
+	CHECK_EQ(dom.channels[1].center_freq_mhz, 5180, "ch1 freq");
+	CHECK(dom.channels[1].dfs, "ch1 dfs");
+	CHECK(!dom.force_update, "force elided");
+}
+
+static void test_decode_reg_domain_malformed(void)
+{
+	u8 rd[32], gr[48], rbuf[64];
+	struct pb_writer dw, gw, rw;
+	struct e80211_wifi_response resp;
+	struct e80211_reg_domain dom;
+
+	/* country_code with the wrong length is rejected (.options
+	 * fixed_length:2). */
+	pb_winit(&dw, rd, sizeof(rd));
+	pb_wfield_len(&dw, 1, (const u8 *)"D", 1);
+	pb_winit(&gw, gr, sizeof(gw));
+	pb_wfield_len(&gw, 1, rd, dw.len);
+	pb_winit(&rw, rbuf, sizeof(rbuf));
+	pb_wfield_varint(&rw, 1, 11);
+	pb_wfield_len(&rw, E80211_WRESP_GET_REG, gr, gw.len);
+	CHECK_EQ(e80211_decode_wifi_response(rbuf, rw.len, &resp), 0,
+		 "envelope");
+	CHECK_EQ(e80211_decode_reg_domain(resp.reg_domain_payload,
+					  resp.reg_domain_payload_len,
+					  &dom), -1, "bad country len");
+
+	/* A truncated reg_domain submessage is rejected. */
+	CHECK_EQ(e80211_decode_reg_domain(gr, gw.len - 1, &dom), -1,
+		 "truncated");
+
+	/* reg_domain with the wrong wire type is rejected. */
+	{
+		u8 bad[8];
+		struct pb_writer bw;
+
+		pb_winit(&bw, bad, sizeof(bad));
+		pb_wfield_varint(&bw, 1, 7);
+		CHECK_EQ(e80211_decode_reg_domain(bad, bw.len, &dom), -1,
+			 "wrong wire type");
+	}
+
+	/* More channel_info entries than the schema max_count clamp at 64
+	 * without failing the decode. */
+	{
+		u8 inner[512], wrapped[560], ci[16];
+		struct pb_writer iw, ow, cw;
+		u8 i;
+
+		pb_winit(&iw, inner, sizeof(inner));
+		pb_wfield_len(&iw, 1, (const u8 *)"US", 2);
+		for (i = 0; i < 65; i++) {
+			pb_winit(&cw, ci, sizeof(ci));
+			pb_wfield_u32(&cw, 1, 2400 + i);
+			pb_wfield_len(&iw, 3, ci, cw.len);
+		}
+		/* GetRegulatoryDomainResponse{reg_domain=1}. */
+		pb_winit(&ow, wrapped, sizeof(wrapped));
+		pb_wfield_len(&ow, 1, inner, iw.len);
+		CHECK_EQ(e80211_decode_reg_domain(wrapped, ow.len, &dom), 0,
+			 "overflow decode");
+		CHECK_EQ(dom.n_channels, E80211_REG_CHANNEL_MAX, "clamped 64");
+	}
+}
+
+static void test_req_get_iface_status(void)
+{
+	u8 buf[16];
+	size_t len;
+	/* WifiMgmtRequest{request_id=GET_IFACE_STATUS(12),
+	 * get_iface_status_req=12: GetInterfaceStatusRequest{iface_index=1}} */
+	static const u8 want[6] = {
+		0x08, 0x0C,				/* request_id = 12 */
+		0x62, 0x02,				/* get_iface_status_req (f12) len 2 */
+		0x08, 0x01,				/*  iface_index = 1 */
+	};
+
+	CHECK_EQ(e80211_req_get_iface_status(buf, sizeof(buf), &len, 1), 0,
+		 "enc");
+	CHECK_EQ(len, sizeof(want), "len 6");
+	CHECK_BUF(buf, want, sizeof(want), "== get iface status bytes");
+}
+
+static void test_roundtrip_iface_status(void)
+{
+	static const u8 bssid[6] = { 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 };
+	u8 st_buf[48], gr[64], rbuf[96];
+	struct pb_writer sw, gw, rw;
+	struct e80211_wifi_response resp;
+	struct e80211_iface_status st;
+
+	/* WifiInterfaceStatus{state=CONNECTED(7), bssid, channel=6,
+	 * rssi=-50}; rssi is int32 -> sign-extended 64-bit varint. */
+	pb_winit(&sw, st_buf, sizeof(st_buf));
+	pb_wfield_varint(&sw, 1, 7);
+	pb_wfield_len(&sw, 4, bssid, sizeof(bssid));
+	pb_wfield_u32(&sw, 5, 6);
+	pb_wfield_varint(&sw, 8, 0xFFFFFFFFFFFFFFCEull);
+
+	/* GetInterfaceStatusResponse{status=1} inside
+	 * WifiMgmtResponse{request_id=12, get_iface_status_resp=6}. */
+	pb_winit(&gw, gr, sizeof(gr));
+	pb_wfield_len(&gw, 1, st_buf, sw.len);
+	pb_winit(&rw, rbuf, sizeof(rbuf));
+	pb_wfield_varint(&rw, 1, 12);
+	pb_wfield_len(&rw, E80211_WRESP_GET_IFACE_STATUS, gr, gw.len);
+
+	CHECK_EQ(e80211_decode_wifi_response(rbuf, rw.len, &resp), 0,
+		 "envelope");
+	CHECK_EQ(resp.payload_field, E80211_WRESP_GET_IFACE_STATUS, "field 6");
+	CHECK(resp.iface_status_payload != NULL, "payload captured");
+	CHECK_EQ(e80211_decode_iface_status(resp.iface_status_payload,
+					    resp.iface_status_payload_len,
+					    &st), 0, "decode");
+	CHECK_EQ(st.state, 7, "state CONNECTED");
+	CHECK(st.bssid_present, "bssid present");
+	CHECK_BUF(st.bssid, bssid, sizeof(bssid), "bssid bytes");
+	CHECK_EQ(st.channel, 6, "channel 6");
+	CHECK_EQ(st.rssi, -50, "rssi -50");
+
+	/* A status without bssid leaves bssid_present clear. */
+	pb_winit(&sw, st_buf, sizeof(st_buf));
+	pb_wfield_varint(&sw, 1, 7);
+	pb_winit(&gw, gr, sizeof(gr));
+	pb_wfield_len(&gw, 1, st_buf, sw.len);
+	CHECK_EQ(e80211_decode_iface_status(gr, gw.len, &st), 0, "decode 2");
+	CHECK(!st.bssid_present, "no bssid");
+}
+
 int main(void)
 {
 	test_req_get_wifi_version();
@@ -460,6 +691,12 @@ int main(void)
 	test_roundtrip_connect_result();
 	test_roundtrip_disconnect_result();
 	test_req_set_ps_config();
+	test_req_get_reg_domain();
+	test_req_set_reg_domain();
+	test_roundtrip_reg_domain();
+	test_decode_reg_domain_malformed();
+	test_req_get_iface_status();
+	test_roundtrip_iface_status();
 	printf("test_proto: %d checks, %d failures -> %s\n",
 	       checks, failures, failures ? "FAIL" : "PASS");
 	return failures ? 1 : 0;
