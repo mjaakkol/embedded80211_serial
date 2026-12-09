@@ -7,16 +7,16 @@ and run **on the Pi only**, never on the development machine.
 ## Resume block
 
 ```text
-Project SHA / branch / dirty files: master; M5 transport portability (46ed529 simdev, 3c3092c SDIO model + selftest, 7f44edd SPI model, 045b307 suite extension) atop M4 (de97a0e ESS fix, 479c624 join, d353a18 data, 77891db power-save) atop M3 (479ee2f); tree clean post-commit (.scratch session handoff untracked)
-Current milestone / next unchecked acceptance criterion: M0-M5 DONE. M4 join + WIFI_DATA + power-save HARDWARE-VERIFIED on the real board (isolated open lab AP); M5 transport portability DONE — SDIO + SPI host-transaction model backends wrapping a shared simdev peer, one identical link-engine suite (handshake/version/enum/event/data/removal + M3/M4 fixtures) passing over both, no transport branching in core/proto/wireless (insmod selftest=1: all PASS). M4 REMAINING (design-gated): regulatory readback (cfg80211 regd model + ADR D12 DFS design), WPA2-PSK (ADR 0006 PMK-vs-passphrase — needs new ADR or human decision), HCI (optional). Then M6 (recovery). M2-UART BLOCKED (J-Link physical access — user).
+Project SHA / branch / dirty files: master; M4 tail regulatory + join-path fix (0e87aa7) atop M5 (46ed529 simdev, 3c3092c SDIO model + selftest, 7f44edd SPI model, 045b307 suite extension) atop M4 (de97a0e ESS fix, 479c624 join, d353a18 data, 77891db power-save) atop M3 (479ee2f); tree clean post-commit (.scratch session handoff untracked)
+Current milestone / next unchecked acceptance criterion: M0-M5 DONE + M4 tail DONE (regulatory readback/SET hardware-verified; join-path split-brain fixed — iw dev wlan1 link shows Connected, zero new kernel WARNs across join/disconnect/rejoin/DHCP). M4 REMAINING (design-gated): WPA2-PSK (ADR 0014 proposed — needs A/B/C decision), HCI (optional). Then M6 (recovery). M2-UART BLOCKED (J-Link physical access — user).
 Pi model / uname -r / header package / module vermagic: Raspberry Pi 4 Model B Rev 1.4 (8 GB, Debian 13 trixie) / 6.18.65+rpt-rpi-v8 / linux-headers-6.18.65-1+rpt1 / e80211.ko vermagic = "6.18.65+rpt-rpi-v8 SMP preempt mod_unload modversions aarch64"
 Peer board / firmware SHA or image ID / NCS version / route profile: nRF7002 DK / build-notfm (no TF-M) from b26bf3eca4 source / NCS v3.4.3 + Zephyr 4.4.2 / USB CDC ACM profile; board NOW bound to native e80211_usb (was stock cdc_acm /dev/ttyACM0)
 Transport / physical identity / peer ifindex / negotiated mask: native USB CDC ACM (e80211_usb, ctrl intf 1-1.1:1.0 + data 1-1.1:1.1) / peer ifindex 1 (wlan0, MTU 1500, mac 62:34:56:78:9a:bc) / mask 0x019F
 Last working wire fixture / source symbol / regeneration command: native USB gates (dmesg): proto-version v1.2; enum wlan0 idx1 type1 mtu1500 mac 62:34:56:78:9a:bc; wifi-version present=1 0.0.0; PI query 17 00 00 00 -> 27 00 00 04 01 9f 01 NN; CRC32C "123456789"=0xE3069283
 Linux files changed / peer handler and proto variant: linux/ = Kbuild, Makefile, core.c, e80211_{types,crc,link,stream,pb,proto,bus,mock,usb,cfg80211}.{h,c}, e80211_transport.h, tests/; peer device/{wifi_mgmt_proxy,net_if_mgmt_proxy,multiplexer}.c
-Last command / observed result / hardware or simulation / log path: wpa_supplicant(nl80211) join on Pi -> .connect -> WifiConnectRequest -> ConnectResultEvent -> cfg80211_connect_result -> CTRL-EVENT-CONNECTED (iw dev wlan1 link: associated); udhcpc DHCP lease from dnsmasq (DISCOVER/OFFER/REQUEST/ACK logged from the RCP MAC); tcpdump -i wlan0 captured ICMP echo-request from wlan1 arriving intact / hardware (real nRF7002 DK, native USB) / this session
-Blocker and exact evidence that would resolve it: M2 UART-profile firmware needs a J-Link reflash (J-Link on dev machine SN 852000646; board at the Pi) — physical access, user decision. GET_WIFI_VERSION (id 7) returns present=1 but 0.0.0 (nrf_wifi NET_REQUEST_WIFI_VERSION unimplemented) — recorded missing primitive, not a host blocker.
-Next command and expected output: M5 COMPLETE (SDIO/SPI model backends + identical suite, hardware-verified on the Pi). Remaining: M4 tail — regulatory readback (GET/SET_REG_DOMAIN; needs cfg80211 regd application model in 6.18 + ADR D12 DFS passthrough design), WPA2-PSK credential path (ADR 0006 design-gated: cfg80211 crypto.psk is a PMK but WifiConnectRequest.psk expects an ASCII passphrase — resolve via new ADR or human decision), HCI coexistence (type 3, optional); then M6 (recovery/handoff). UART-bus parity deferred to J-Link access.
+Last command / observed result / hardware or simulation / log path: fresh join after rmmod/insmod: wpa_supplicant COMPLETED, iw dev wlan1 link "Connected to <lab AP BSSID> (on wlan1)", udhcpc lease 10.0.0.198, dmesg WARN count unchanged across join/disconnect/reconnect; regulatory: "regulatory readback: country US, 42 channel entries", iw reg get per-channel US rules (DFS + NO-IR), iw reg set DE/US -> "confirmed by firmware" / hardware (real nRF7002 DK, native USB) / this session
+Blocker and exact evidence that would resolve it: M2 UART-profile firmware needs a J-Link reflash (J-Link on dev machine SN 852000646; board at the Pi) — physical access, user decision. WPA2-PSK gated on ADR 0014 decision (A: firmware accepts PMK association / B: provisioning path / C: keep -EOPNOTSUPP). GET_WIFI_VERSION (id 7) returns present=1 but 0.0.0 — recorded missing primitive, not a host blocker.
+Next command and expected output: M6 (recovery scenarios: queue saturation, late replies, peer reboot, attach/detach, unplug mid-scan/TX, suspend/resume, loaded teardown; counters + sanitized diagnostics; clean-checkout reproducible build). WPA2-PSK after the ADR 0014 decision; HCI optional. UART-bus parity deferred to J-Link access.
 ```
 
 ## M0 evidence (2026-12-09)
@@ -186,3 +186,54 @@ request/response and events behave the same over every transport):
   selftest=1` -> `INSMOD_RC=0`, "e80211 model selftest: all PASS" — the M1
   mock suite (6/6) and the model suite (SDIO + SPI) are green; `W=1` build
   clean.
+
+## M4 tail: regulatory readback/SET + join-path fix (2026-12-09)
+
+Commit `0e87aa7` (atop M5). Hardware-verified on the real nRF7002 DK
+(native USB) against the isolated open lab AP; Pi RPi4 8 GB,
+`6.18.65+rpt-rpi-v8`.
+
+**Regulatory (ADR 0005 D12):**
+- Codec: `e80211_req_get_reg_domain` / `e80211_req_set_reg_domain` /
+  `e80211_decode_reg_domain`; byte-exact fixtures verified with protoc on
+  the Pi (GET `08 0b 5a 02 08 01`, SET `08 0a 52 08 08 01 12 04 0a 02 55 53`).
+- Driver: readback at registration — GET_REG_DOMAIN, validate country
+  (isalpha) + channels, build `ieee80211_regdomain` (per-channel 20 MHz
+  rules center±10 MHz, `max_eirp=DBM_TO_MBM(max_power_dbm)`,
+  passive→`NL80211_RRF_NO_IR_ALL`, dfs→`NL80211_RRF_DFS`, `dfs_cac_ms=0`),
+  set `REGULATORY_CUSTOM_REG` before `wiphy_apply_custom_regulatory`
+  (kernel WARNs otherwise), free the driver-owned original at unregister
+  (cfg80211 copies the regd).
+- `reg_notifier`: forwards `iw reg set` → SET_REG_DOMAIN (15 s timeout),
+  logs the firmware verdict (firmware re-GETs to confirm), updates
+  `reg_country`. Host reg view pins at registration by design — firmware
+  enforces radio-level truth; self-heals on next reload.
+- Evidence: dmesg "regulatory readback: country US, 42 channel entries
+  reported"; `iw reg get` shows per-channel US rules (DFS 5250-5330 /
+  5490-5730, NO-IR 5835-5895); `iw reg set DE` / `US` → "regulatory domain
+  DE/US confirmed by firmware"; fresh scan under custom reg = 32 BSS.
+
+**Join-path fix (split-brain):** firmware associated and DHCP worked, but
+`iw dev wlan1 link` said "Not connected" and every join raised
+`WARN_ON(bss_not_found)` (net/wireless/sme.c:845). Two defects:
+- `ConnectResultEvent` carries only a status — no BSSID — so
+  `cfg80211_connect_result` got a zero BSSID and missed the scan cache.
+  Fixed: completion reads the associated BSSID back with GET_IFACE_STATUS
+  (id 12) in a workqueue worker (the query's response is delivered by the
+  same bus RX worker that dispatched the event — an inline query would
+  deadlock), falling back to the request BSSID with a warning on readback
+  failure.
+- Root cause of the persistent WARN: association state survives
+  rmmod/insmod, so a new join tears down the stale association first; that
+  `DisconnectResultEvent` was forwarded unconditionally and
+  `__cfg80211_disconnected` clears `wdev->u.client.ssid_len` — the
+  subsequent connect_result BSS lookup then failed on SSID length (probe:
+  `ssid_len=0`, `get_bss(with ssid) -> NULL`). Fixed: disconnect forwarding
+  is gated on a `link_connected` flag (set on reported success, cleared on
+  a forwarded disconnect); events about links never reported connected are
+  ignored. Probe after fix: `ssid_len=10`, `FOUND`.
+- Evidence: join → `iw dev wlan1 link` Connected (correct BSSID); zero new
+  WARNs across join / `wpa_cli disconnect` (still forwarded: wpa
+  DISCONNECTED, iw Not connected) / `wpa_cli reconnect` (stale association
+  present) / DHCP lease; test_proto 140 checks green (iface-status
+  round-trip incl. rssi −50 sign extension); W=1 clean.
