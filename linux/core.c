@@ -12,6 +12,7 @@
 
 #include "e80211_crc.h"
 #include "e80211_mock.h"
+#include "e80211_model_test.h"
 #include "e80211_usb.h"
 
 #define E80211_CRC_CHECK_WANT 0xE3069283u
@@ -43,6 +44,11 @@ static int __init e80211_init(void)
 
 	if (selftest) {
 		rc = e80211_mock_selftest();
+		if (rc) {
+			e80211_usb_exit();
+			return rc;
+		}
+		rc = e80211_model_selftest();
 		if (rc) {
 			e80211_usb_exit();
 			return rc;

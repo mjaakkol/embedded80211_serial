@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: GPL-2.0 */
+/*
+ * M5 transport-model self-test — one identical scenario suite over the SDIO
+ * and SPI host-transaction models.
+ *
+ * Both models wrap the same bus-agnostic device peer (e80211_simdev) and
+ * expose the same link-engine surface, so the scenarios are written once
+ * against a small backend abstraction and run unchanged per model. They prove
+ * the M5 portability contract: the link core stays transport-agnostic, a model
+ * delivers RX — including unsolicited frames — with no application TX pending,
+ * reassembles frames that span block boundaries, and handles device removal.
+ *
+ * Runs from the module load hook (`insmod e80211.ko selftest=1`) after the M1
+ * mock self-test. Returns the failure count.
+ */
+#include <linux/delay.h>
+#include <linux/kernel.h>
+#include <linux/printk.h>
+#include <linux/string.h>
+
+#include "e80211_link.h"
+#include "e80211_bus.h"
+#include "e80211_simdev.h"
+#include "e80211_sdio_model.h"
+#include "e80211_model_test.h"
+
+/* Expected PROTOCOL_INFO answer from the simdev peer (mirrors firmware). */
+#define MODEL_PI_VER		1
+#define MODEL_PI_MASK		0x019f
+
+static int model_fails;
+
+#define MODEL_EXPECT(cond, fmt, ...)					\
+	do {								\
+		if (!(cond)) {						\
+			model_fails++;				\
+			pr_err("e80211 model selftest FAIL: " fmt "\n",	\
+			       ##__VA_ARGS__);				\
+		}							\
+	} while (0)
+
+/* Backend abstraction: the suite below runs over SDIO and SPI unchanged. */
+struct e80211_model_backend {
+	const char *name;
+	void *(*create)(void);
+	void (*destroy)(void *);
+	struct e80211_transport *(*transport)(void *);
+	struct e80211_simdev *(*dev)(void *);
+	void (*remove)(void *);
+};
+
+/* --- SDIO backend (the SPI backend slots in identically later) --- */
+static void *sdio_create(void) { return e80211_sdio_model_create(); }
+static void sdio_destroy(void *m) { e80211_sdio_model_destroy(m); }
+static struct e80211_transport *sdio_transport(void *m)
+{
+	return e80211_sdio_model_transport(m);
+}
+static struct e80211_simdev *sdio_dev(void *m)
+{
+	return e80211_sdio_model_dev(m);
+}
+static void sdio_remove(void *m) { e80211_sdio_model_remove(m); }
+
+static const struct e80211_model_backend sdio_backend = {
+	.name		= "sdio",
+	.create		= sdio_create,
+	.destroy	= sdio_destroy,
+	.transport	= sdio_transport,
+	.dev		= sdio_dev,
+	.remove		= sdio_remove,
+};
+
+static void notif_cb(const u8 *payload, size_t len, void *user)
+{
+	unsigned int *count = user;
+
+	(void)payload;
+	(void)len;
+	(*count)++;
+}
+
+/* Open a bus over a fresh model; returns the model, NULL on failure (the
+ * failure is already recorded). Caller destroys bus then model. */
+static void *model_open(const struct e80211_model_backend *be,
+			struct e80211_bus **busp,
+			struct e80211_simdev **devp)
+{
+	void *model = be->create();
+	struct e80211_bus *bus;
+
+	if (!model) {
+		MODEL_EXPECT(0, "%s create", be->name);
+		return NULL;
+	}
+	bus = e80211_bus_create(be->transport(model));
+	if (IS_ERR(bus)) {
+		MODEL_EXPECT(0, "%s bus_create", be->name);
+		be->destroy(model);
+		return NULL;
+	}
+	if (e80211_bus_open(bus) != 0) {
+		MODEL_EXPECT(0, "%s bus_open", be->name);
+		e80211_bus_destroy(bus);
+		be->destroy(model);
+		return NULL;
+	}
+	*busp = bus;
+	*devp = be->dev(model);
+	return model;
+}
+
+static void test_handshake(const struct e80211_model_backend *be)
+{
+	void *model;
+	struct e80211_bus *bus;
+	struct e80211_simdev *dev;
+
+	model = model_open(be, &bus, &dev);
+	if (!model)
+		return;
+	MODEL_EXPECT(e80211_bus_protocol_version(bus) == MODEL_PI_VER,
+		    "%s proto ver %u", be->name,
+		    e80211_bus_protocol_version(bus));
+	MODEL_EXPECT(e80211_bus_supported_types(bus) == MODEL_PI_MASK,
+		    "%s mask 0x%04x", be->name,
+		    e80211_bus_supported_types(bus));
+	/* The handshake PI query is the only host frame so far. */
+	MODEL_EXPECT(e80211_simdev_tx_count(dev) == 1, "%s tx count %zu",
+		    be->name, e80211_simdev_tx_count(dev));
+	e80211_bus_destroy(bus);
+	be->destroy(model);
+}
+
+static void test_request_response(const struct e80211_model_backend *be)
+{
+	void *model;
+	struct e80211_bus *bus;
+	struct e80211_simdev *dev;
+	static const u8 req[4] = { 0x08, 0x07, 0x3a, 0x00 };
+	static const u8 canned[2] = { 0x08, 0x01 };
+	u8 resp[64];
+	size_t resp_len = sizeof(resp);
+	int rc;
+
+	model = model_open(be, &bus, &dev);
+	if (!model)
+		return;
+	e80211_simdev_set_response(dev, canned, sizeof(canned));
+	rc = e80211_bus_request(bus, E80211_WIFI_MGMT, req, sizeof(req),
+				resp, &resp_len, 1000, NULL, NULL);
+	MODEL_EXPECT(rc == 0, "%s request rc=%d", be->name, rc);
+	MODEL_EXPECT(resp_len == 2 && resp[0] == 0x08 && resp[1] == 0x01,
+		    "%s resp mismatch", be->name);
+	e80211_bus_destroy(bus);
+	be->destroy(model);
+}
+
+/* The M5 core contract: an unsolicited device frame is delivered with no
+ * application TX pending — the host-read poll picks it up off the data-ready
+ * line, exactly as an SDIO host services the data-ready IRQ. */
+static void test_unsolicited_no_tx(const struct e80211_model_backend *be)
+{
+	void *model;
+	struct e80211_bus *bus;
+	struct e80211_simdev *dev;
+	static const u8 note[2] = { 0x10, 0x01 };
+	unsigned int notified = 0;
+	int i, rc;
+
+	model = model_open(be, &bus, &dev);
+	if (!model)
+		return;
+	rc = e80211_bus_register_handler(bus, E80211_WIFI_MGMT, notif_cb,
+					 &notified);
+	MODEL_EXPECT(rc == 0, "%s register rc=%d", be->name, rc);
+	e80211_simdev_inject_unsolicited(dev, E80211_WIFI_MGMT, 1, note,
+					 sizeof(note));
+	for (i = 0; i < 300 && !notified; i++)
+		msleep(1);
+	MODEL_EXPECT(notified == 1, "%s unsolicited not delivered (%u)",
+		    be->name, notified);
+	e80211_bus_destroy(bus);
+	be->destroy(model);
+}
+
+static void test_removal(const struct e80211_model_backend *be)
+{
+	void *model;
+	struct e80211_bus *bus;
+	struct e80211_simdev *dev;
+	static const u8 req[4] = { 0x08, 0x07, 0x3a, 0x00 };
+	u8 resp[64];
+	size_t resp_len = sizeof(resp);
+	int rc;
+
+	model = model_open(be, &bus, &dev);
+	if (!model)
+		return;
+	be->remove(model);
+	rc = e80211_bus_request(bus, E80211_WIFI_MGMT, req, sizeof(req),
+				resp, &resp_len, 100, NULL, NULL);
+	MODEL_EXPECT(rc != 0, "%s request after removal rc=%d", be->name, rc);
+	e80211_bus_destroy(bus);
+	be->destroy(model);
+}
+
+/* --- SDIO-specific: a frame larger than one block window reassembles
+ * byte-exact across multiple host reads. --- */
+struct bb_ctx {
+	unsigned int notified;
+	size_t got_len;
+	u8 got[80];
+};
+
+static void bb_cb(const u8 *payload, size_t len, void *user)
+{
+	struct bb_ctx *ctx = user;
+
+	ctx->notified++;
+	if (len <= sizeof(ctx->got)) {
+		ctx->got_len = len;
+		memcpy(ctx->got, payload, len);
+	}
+}
+
+static void test_sdio_block_boundary(void)
+{
+	struct e80211_sdio_model *m = e80211_sdio_model_create();
+	struct e80211_bus *bus;
+	struct e80211_simdev *dev;
+	struct bb_ctx ctx = { 0 };
+	u8 payload[40];
+	int i, rc;
+
+	if (!m) {
+		MODEL_EXPECT(0, "sdio bb create");
+		return;
+	}
+	/* 8-byte blocks: the 44-byte frame (4 hdr + 40 payload) spans six
+	 * host reads and must reassemble exactly. */
+	e80211_sdio_model_set_block_size(m, 8);
+	dev = e80211_sdio_model_dev(m);
+	bus = e80211_bus_create(e80211_sdio_model_transport(m));
+	if (IS_ERR(bus)) {
+		MODEL_EXPECT(0, "sdio bb bus_create");
+		e80211_sdio_model_destroy(m);
+		return;
+	}
+	if (e80211_bus_open(bus) != 0) {
+		MODEL_EXPECT(0, "sdio bb bus_open");
+		e80211_bus_destroy(bus);
+		e80211_sdio_model_destroy(m);
+		return;
+	}
+	for (i = 0; i < (int)sizeof(payload); i++)
+		payload[i] = (u8)(0xa0 + i);
+	rc = e80211_bus_register_handler(bus, E80211_WIFI_DATA, bb_cb, &ctx);
+	MODEL_EXPECT(rc == 0, "sdio bb register rc=%d", rc);
+	e80211_simdev_inject_unsolicited(dev, E80211_WIFI_DATA, 1, payload,
+					 sizeof(payload));
+	for (i = 0; i < 300 && !ctx.notified; i++)
+		msleep(1);
+	MODEL_EXPECT(ctx.notified == 1, "sdio bb not delivered (%u)",
+		    ctx.notified);
+	MODEL_EXPECT(ctx.got_len == sizeof(payload), "sdio bb len %zu",
+		    ctx.got_len);
+	MODEL_EXPECT(ctx.got_len == sizeof(payload) &&
+		     memcmp(ctx.got, payload, sizeof(payload)) == 0,
+		    "sdio bb payload mismatch");
+	e80211_bus_destroy(bus);
+	e80211_sdio_model_destroy(m);
+}
+
+int e80211_model_selftest(void)
+{
+	model_fails = 0;
+
+	/* Identical suite over every backend. */
+	test_handshake(&sdio_backend);
+	test_request_response(&sdio_backend);
+	test_unsolicited_no_tx(&sdio_backend);
+	test_removal(&sdio_backend);
+	/* SDIO-specific geometry test. */
+	test_sdio_block_boundary();
+	/* The SPI backend and its SPI-specific tests slot in here when
+	 * e80211_spi_model lands; the common suite above is reused unchanged. */
+
+	if (model_fails)
+		pr_err("e80211 model selftest: %d failure(s)\n", model_fails);
+	else
+		pr_info("e80211 model selftest: all PASS\n");
+	return model_fails;
+}
