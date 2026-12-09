@@ -16,6 +16,7 @@ e80211-y += e80211_bus.o
 e80211-y += e80211_mock.o
 e80211-y += e80211_simdev.o
 e80211-y += e80211_sdio_model.o
+e80211-y += e80211_spi_model.o
 e80211-y += e80211_model_test.o
 e80211-y += e80211_usb.o
 e80211-y += e80211_stream.o

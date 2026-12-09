@@ -22,6 +22,7 @@
 #include "e80211_bus.h"
 #include "e80211_simdev.h"
 #include "e80211_sdio_model.h"
+#include "e80211_spi_model.h"
 #include "e80211_model_test.h"
 
 /* Expected PROTOCOL_INFO answer from the simdev peer (mirrors firmware). */
@@ -69,6 +70,28 @@ static const struct e80211_model_backend sdio_backend = {
 	.transport	= sdio_transport,
 	.dev		= sdio_dev,
 	.remove		= sdio_remove,
+};
+
+/* --- SPI backend (identical suite) --- */
+static void *spi_create(void) { return e80211_spi_model_create(); }
+static void spi_destroy(void *m) { e80211_spi_model_destroy(m); }
+static struct e80211_transport *spi_transport(void *m)
+{
+	return e80211_spi_model_transport(m);
+}
+static struct e80211_simdev *spi_dev(void *m)
+{
+	return e80211_spi_model_dev(m);
+}
+static void spi_remove(void *m) { e80211_spi_model_remove(m); }
+
+static const struct e80211_model_backend spi_backend = {
+	.name		= "spi",
+	.create		= spi_create,
+	.destroy	= spi_destroy,
+	.transport	= spi_transport,
+	.dev		= spi_dev,
+	.remove		= spi_remove,
 };
 
 static void notif_cb(const u8 *payload, size_t len, void *user)
@@ -281,10 +304,13 @@ int e80211_model_selftest(void)
 	test_request_response(&sdio_backend);
 	test_unsolicited_no_tx(&sdio_backend);
 	test_removal(&sdio_backend);
+	/* The identical suite over the SPI backend. */
+	test_handshake(&spi_backend);
+	test_request_response(&spi_backend);
+	test_unsolicited_no_tx(&spi_backend);
+	test_removal(&spi_backend);
 	/* SDIO-specific geometry test. */
 	test_sdio_block_boundary();
-	/* The SPI backend and its SPI-specific tests slot in here when
-	 * e80211_spi_model lands; the common suite above is reused unchanged. */
 
 	if (model_fails)
 		pr_err("e80211 model selftest: %d failure(s)\n", model_fails);
