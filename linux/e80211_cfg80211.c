@@ -106,6 +106,9 @@ struct e80211_cfg80211 {
 	/* Connect state (guarded by lock). */
 	bool			connect_pending;
 	u8			connect_bssid[6];
+	/* Data-path TX: bounded queue drained by tx_worker (bus_send sleeps). */
+	struct sk_buff_head	tx_queue;
+	struct work_struct	tx_worker;
 };
 
 static void e80211_fill_channels(void)
@@ -464,13 +467,92 @@ static const struct cfg80211_ops e80211_cfg80211_ops = {
 	.disconnect	= e80211_cfg80211_disconnect,
 };
 
-/* ---- netdev ops (data path is M4; stubs keep the netdev sane) ---- */
+/* ---- Data path (M4): WIFI_DATA TX queue + RX to netdev ---- */
 
-static netdev_tx_t e80211_xmit_stub(struct sk_buff *skb,
-				    struct net_device *dev)
+#define E80211_TX_QMAX		64	/* bounded TX queue depth (skbs) */
+
+/* Dequeue one skb for the TX worker (atomic; xmit enqueues, worker sends). */
+static struct sk_buff *e80211_tx_dequeue(struct e80211_cfg80211 *cfg)
 {
-	kfree_skb(skb);
+	struct sk_buff *skb;
+	unsigned long flags;
+
+	spin_lock_irqsave(&cfg->tx_queue.lock, flags);
+	skb = __skb_dequeue(&cfg->tx_queue);
+	spin_unlock_irqrestore(&cfg->tx_queue.lock, flags);
+	return skb;
+}
+
+/* Drain the TX queue: linearize each frame and hand it to the bus. bus_send
+ * sleeps (tx_lock), so this runs in a workqueue, never in xmit context. */
+static void e80211_tx_worker(struct work_struct *work)
+{
+	struct e80211_cfg80211 *cfg = container_of(work,
+				struct e80211_cfg80211, tx_worker);
+	struct sk_buff *skb;
+
+	while ((skb = e80211_tx_dequeue(cfg)) != NULL) {
+		int rc;
+
+		if (skb_linearize(skb) == 0) {
+			rc = e80211_bus_send(cfg->bus, E80211_WIFI_DATA,
+					     skb->data, skb->len);
+			if (rc)
+				netdev_dbg(cfg->ndev, "WIFI_DATA tx err %d\n",
+					   rc);
+		}
+		kfree_skb(skb);
+	}
+	if (netif_queue_stopped(cfg->ndev))
+		netif_wake_queue(cfg->ndev);
+}
+
+/* ndo_start_xmit: enqueue the frame (atomic, no sleeping). Bounded queue;
+ * stop the netdev when full, the worker wakes it after draining. */
+static netdev_tx_t e80211_start_xmit(struct sk_buff *skb,
+				     struct net_device *dev)
+{
+	struct e80211_cfg80211 *cfg = ((struct e80211_vif *)
+				       netdev_priv(dev))->cfg;
+	unsigned long flags;
+
+	spin_lock_irqsave(&cfg->tx_queue.lock, flags);
+	if (skb_queue_len(&cfg->tx_queue) >= E80211_TX_QMAX) {
+		spin_unlock_irqrestore(&cfg->tx_queue.lock, flags);
+		netif_stop_queue(dev);
+		kfree_skb(skb);
+		/* Schedule the drain worker even on drop so it wakes the queue
+		 * after the stop (closes the SMP stop-vs-worker-exit race). */
+		schedule_work(&cfg->tx_worker);
+		return NETDEV_TX_OK;
+	}
+	__skb_queue_tail(&cfg->tx_queue, skb);
+	spin_unlock_irqrestore(&cfg->tx_queue.lock, flags);
+
+	schedule_work(&cfg->tx_worker);
 	return NETDEV_TX_OK;
+}
+
+/* WIFI_DATA port handler (bus RX workqueue): a complete Ethernet frame from
+ * the radio. Bound the length (ingress validation), then hand it up. */
+static void e80211_wifi_data_rx(const u8 *payload, size_t len, void *user)
+{
+	struct e80211_cfg80211 *cfg = user;
+	struct net_device *ndev = cfg->ndev;
+	struct sk_buff *skb;
+
+	if (!ndev || len < ETH_HLEN)
+		return;		/* not ready / runt frame */
+	if (len > ndev->mtu + ETH_HLEN + 4)
+		return;		/* oversize: MTU + header + one VLAN tag */
+
+	skb = netdev_alloc_skb(ndev, len + NET_SKB_PAD);
+	if (!skb)
+		return;		/* drop under memory pressure */
+
+	memcpy(skb_put(skb, len), payload, len);
+	skb->protocol = eth_type_trans(skb, ndev);
+	netif_receive_skb(skb);
 }
 
 static int e80211_ndo_open(struct net_device *dev)
@@ -486,7 +568,7 @@ static int e80211_ndo_stop(struct net_device *dev)
 static const struct net_device_ops e80211_netdev_ops = {
 	.ndo_open		= e80211_ndo_open,
 	.ndo_stop		= e80211_ndo_stop,
-	.ndo_start_xmit		= e80211_xmit_stub,
+	.ndo_start_xmit		= e80211_start_xmit,
 };
 
 /* ---- register / unregister ---- */
@@ -516,6 +598,8 @@ struct e80211_cfg80211 *e80211_cfg80211_register(struct e80211_bus *bus,
 	cfg->wiphy = wiphy;
 	mutex_init(&cfg->lock);
 	INIT_DELAYED_WORK(&cfg->scan_timeout, e80211_scan_timeout_fn);
+	skb_queue_head_init(&cfg->tx_queue);
+	INIT_WORK(&cfg->tx_worker, e80211_tx_worker);
 
 	wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION);
 	wiphy->bands[NL80211_BAND_2GHZ] = &e80211_band_2g;
@@ -554,8 +638,20 @@ struct e80211_cfg80211 *e80211_cfg80211_register(struct e80211_bus *bus,
 		return ERR_PTR(rc);
 	}
 
+	/* Claim WIFI_DATA for the data path (RX frames -> netdev). */
+	rc = e80211_bus_register_handler(bus, E80211_WIFI_DATA,
+					 e80211_wifi_data_rx, cfg);
+	if (rc) {
+		e80211_bus_release_handler(bus, E80211_WIFI_MGMT);
+		free_netdev(ndev);
+		wiphy_unregister(wiphy);
+		wiphy_free(wiphy);
+		return ERR_PTR(rc);
+	}
+
 	rc = register_netdev(ndev);
 	if (rc) {
+		e80211_bus_release_handler(bus, E80211_WIFI_DATA);
 		e80211_bus_release_handler(bus, E80211_WIFI_MGMT);
 		free_netdev(ndev);
 		wiphy_unregister(wiphy);
@@ -581,9 +677,12 @@ void e80211_cfg80211_unregister(struct e80211_cfg80211 *cfg)
 
 	cancel_delayed_work_sync(&cfg->scan_timeout);
 	e80211_scan_complete(cfg, true, NULL);
+	cancel_work_sync(&cfg->tx_worker);
+	skb_queue_purge(&cfg->tx_queue);
 
 	if (ndev) {
 		e80211_bus_release_handler(cfg->bus, E80211_WIFI_MGMT);
+		e80211_bus_release_handler(cfg->bus, E80211_WIFI_DATA);
 		unregister_netdev(ndev);
 		free_netdev(ndev);
 	}
