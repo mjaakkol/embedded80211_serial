@@ -1,7 +1,7 @@
 # E2E USB Blocker — Continuation Notes
 
 **Last updated:** 2026-12-08
-**Status:** RESOLVED — the nRF5340 USB "hardware" diagnosis was wrong. The
+**Status:** CLOSED (resolved + verified) — the nRF5340 USB "hardware" diagnosis was wrong. The
 nrf7002dk board app never called `usbd_stack_init()`, so the USBD stack was
 never enabled and the CDC-ACM port never enumerated. Fixed in
 `nrf7002dk/src/main.c`; the board now enumerates as `2fe3:0001
@@ -9,7 +9,7 @@ acm-nrf7002dk`. The echo app had been enumerating on the same cable/port all
 along, which proves the physical path was fine. E2E ping passes on both the
 nRF7002 DK and the nRF54LM20 DK (DHCP lease + 4/4 echo replies). The history
 below is kept as-is; the "Root cause assessment" hardware conclusion is
-superseded by this note.
+superseded by this note. **Closed 2026-12-08** — the Renode host-app E2E passes end-to-end (Wi-Fi DHCP+ping 4/4, BT scan) on the nRF7002 DK; the follow-on Wi-Fi throughput perf test is green too (docs/wifi_performance_results.csv, ADR 0010). Everything below this line is historical record, including commit IDs that predate the history squash.
 
 BT on the nRF7002 DK now works (was: intermittent `bt_hci_driver: Endpoint
 binding failed with -11`). Root cause: the BT HCI driver binds once at boot
