@@ -417,6 +417,31 @@ static void test_roundtrip_disconnect_result(void)
 	CHECK(!res.reason_code_present, "reason absent when omitted");
 }
 
+static void test_req_set_ps_config(void)
+{
+	u8 buf[96];
+	size_t len;
+	/* WifiMgmtRequest{request_id=SET_PS_CONFIG(8), set_ps_config_req=8:
+	 * SetPowerSaveConfigRequest{iface_index=1, config: WifiPowerSaveConfig
+	 * {ps_settings: WifiPsSettings{enabled=ENABLE(1), timeout_ms=500},
+	 * type=MODEM(1)}}} == 17 bytes. */
+	static const u8 want[17] = {
+		0x08, 0x08,				/* request_id = 8 */
+		0x42, 0x0D,				/* set_ps_config_req (f8) len 13 */
+		0x08, 0x01,				/*  iface_index = 1 */
+		0x12, 0x09,				/*  config (f2) len 9 */
+		0x0A, 0x05,				/*   ps_settings (f1) len 5 */
+		0x08, 0x01,				/*    enabled = ENABLE (1) */
+		0x20, 0xF4, 0x03,			/*    timeout_ms = 500 */
+		0x10, 0x01,				/*   type = MODEM (1) */
+	};
+
+	CHECK_EQ(e80211_req_set_ps_config(buf, sizeof(buf), &len, 1, 1, 500),
+		 0, "enc");
+	CHECK_EQ(len, sizeof(want), "len 17");
+	CHECK_BUF(buf, want, sizeof(want), "== PS config bytes");
+}
+
 int main(void)
 {
 	test_req_get_wifi_version();
@@ -434,6 +459,7 @@ int main(void)
 	test_req_disconnect();
 	test_roundtrip_connect_result();
 	test_roundtrip_disconnect_result();
+	test_req_set_ps_config();
 	printf("test_proto: %d checks, %d failures -> %s\n",
 	       checks, failures, failures ? "FAIL" : "PASS");
 	return failures ? 1 : 0;

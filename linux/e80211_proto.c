@@ -722,3 +722,55 @@ int e80211_decode_disconnect_result(const u8 *data, size_t len,
 	}
 	return 0;
 }
+
+/* ------------------------------------------------------------------ */
+/* Power save (M4 settings): SET_PS_CONFIG request                      */
+/* ------------------------------------------------------------------ */
+
+int e80211_req_set_ps_config(u8 *buf, size_t cap, size_t *out_len,
+			     u32 iface_index, int enabled, u32 timeout_ms)
+{
+	u8 ps[16], cfg[24], req[40];
+	struct pb_writer pw, cw, rw, w;
+	int rc;
+
+	/* WifiPsSettings{enabled=1, timeout_ms=4 (when set)}. */
+	pb_winit(&pw, ps, sizeof(ps));
+	rc = pb_wfield_varint(&pw, 1, enabled ? 1 : 0);
+	if (rc)
+		return rc;
+	if (timeout_ms) {
+		rc = pb_wfield_u32(&pw, 4, timeout_ms);
+		if (rc)
+			return rc;
+	}
+
+	/* WifiPowerSaveConfig{ps_settings=1, type=2:MODEM}. */
+	pb_winit(&cw, cfg, sizeof(cfg));
+	rc = pb_wfield_len(&cw, 1, ps, pw.len);
+	if (rc)
+		return rc;
+	rc = pb_wfield_u32(&cw, 2, E80211_PS_MODEM);
+	if (rc)
+		return rc;
+
+	/* SetPowerSaveConfigRequest{iface_index=1, config=2}. */
+	pb_winit(&rw, req, sizeof(req));
+	rc = pb_wfield_u32(&rw, 1, iface_index);
+	if (rc)
+		return rc;
+	rc = pb_wfield_len(&rw, 2, cfg, cw.len);
+	if (rc)
+		return rc;
+
+	/* WifiMgmtRequest{request_id=SET_PS_CONFIG(8), set_ps_config_req=8}. */
+	pb_winit(&w, buf, cap);
+	rc = pb_wfield_varint(&w, 1, E80211_REQ_SET_PS_CONFIG);
+	if (rc)
+		return rc;
+	rc = pb_wfield_len(&w, E80211_WREQ_SET_PS, req, rw.len);
+	if (rc)
+		return rc;
+	*out_len = w.len;
+	return w.overflow ? -1 : 0;
+}

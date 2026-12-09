@@ -460,11 +460,39 @@ static void e80211_cfg80211_abort_scan(struct wiphy *wiphy,
 	e80211_scan_complete(cfg, true, NULL);
 }
 
+/* cfg80211 .set_power_mgmt: toggle power save via SET_PS_CONFIG. The
+ * firmware applies state, timeout and mode (legacy/MODEM) per net_mgmt. */
+static int e80211_cfg80211_set_power_mgmt(struct wiphy *wiphy,
+					  struct net_device *dev,
+					  bool enabled, int timeout)
+{
+	struct e80211_cfg80211 *cfg = wiphy_priv(wiphy);
+	u8 req[64], resp[64];
+	size_t req_len, resp_len;
+	int rc;
+
+	(void)dev;
+	if (timeout < 0)
+		timeout = 0;
+
+	if (e80211_req_set_ps_config(req, sizeof(req), &req_len,
+				     cfg->peer_ifindex, enabled,
+				     (u32)timeout) != 0)
+		return -EIO;
+
+	resp_len = sizeof(resp);
+	rc = e80211_bus_request(cfg->bus, E80211_WIFI_MGMT, req, req_len,
+				resp, &resp_len, 5000, e80211_req_id_filter,
+				(void *)(uintptr_t)E80211_REQ_SET_PS_CONFIG);
+	return rc;
+}
+
 static const struct cfg80211_ops e80211_cfg80211_ops = {
 	.scan		= e80211_cfg80211_scan,
 	.abort_scan	= e80211_cfg80211_abort_scan,
 	.connect	= e80211_cfg80211_connect,
 	.disconnect	= e80211_cfg80211_disconnect,
+	.set_power_mgmt	= e80211_cfg80211_set_power_mgmt,
 };
 
 /* ---- Data path (M4): WIFI_DATA TX queue + RX to netdev ---- */

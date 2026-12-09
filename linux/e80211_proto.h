@@ -222,4 +222,11 @@ int e80211_decode_connect_result(const u8 *data, size_t len,
 				 struct e80211_connect_result *out);
 int e80211_decode_disconnect_result(const u8 *data, size_t len,
 				    struct e80211_disconnect_result *out);
+
+/* ---- Power save (M4 settings) --------------------------------------
+ * wifi.proto SetPowerSaveConfigRequest -> NET_REQUEST_WIFI_PS. */
+#define E80211_PS_MODEM		1u	/* WifiPowerSaveType MODEM (legacy PSPOLL) */
+
+int e80211_req_set_ps_config(u8 *buf, size_t cap, size_t *out_len,
+			     u32 iface_index, int enabled, u32 timeout_ms);
 #endif /* E80211_PROTO_H */
