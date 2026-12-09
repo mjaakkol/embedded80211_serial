@@ -7,16 +7,16 @@ and run **on the Pi only**, never on the development machine.
 ## Resume block
 
 ```text
-Project SHA / branch / dirty files: b26bf3eca4 (master) + uncommitted linux/ host work
-Current milestone / next unchecked acceptance criterion: M0 DONE, M1 DONE (link engine + codecs + mock; 287 userspace checks + 6/6 kernel self-tests PASS on Pi). M2 NEXT — native USB CDC ACM backend + serdev UART backend on the nRF7002 DK; per-bus gates: type 7 handshake + type 2 enumeration + type 0 version on EACH bus.
+Project SHA / branch / dirty files: 5889b7d90d (master: M0+M1) + M2 USB native driver committed this session
+Current milestone / next unchecked acceptance criterion: M0 DONE, M1 DONE, M2-USB DONE (native USB CDC ACM driver on the real board: handshake + type7/enum/version gates PASS). M2-UART BLOCKED (J-Link physical access — user). M3 NEXT: cfg80211 wiphy/netdev + wildcard scan (USB bus actionable now; UART bus parity when J-Link is available).
 Pi model / uname -r / header package / module vermagic: Raspberry Pi 4 Model B Rev 1.4 (8 GB, Debian 13 trixie) / 6.18.65+rpt-rpi-v8 / linux-headers-6.18.65-1+rpt1 / e80211.ko vermagic = "6.18.65+rpt-rpi-v8 SMP preempt mod_unload modversions aarch64"
-Peer board / firmware SHA or image ID / NCS version / route profile: nRF7002 DK / build-notfm (no TF-M) from b26bf3eca4 source / NCS v3.4.3 + Zephyr 4.4.2 / USB CDC ACM profile, /dev/ttyACM0
-Transport / physical identity / peer ifindex / negotiated mask: M0 reference = USB CDC ACM / peer ifindex 1 (wlan0, MTU 1500) / mask 0x019F
-Last working wire fixture / source symbol / regeneration command: PI query 17 00 00 00 -> 27 00 00 04 01 9f 01 NN; GET_WIFI_VERSION req 08 07 3a 00; netif enum req 08 01 12 02 08 01; CRC32C "123456789"=0xE3069283
-Linux files changed / peer handler and proto variant: linux/ = Kbuild, Makefile, core.c, e80211_{types,crc,link,stream,pb,proto,bus,mock}.{h,c}, e80211_transport.h, tests/; peer device/{wifi_mgmt_proxy,net_if_mgmt_proxy,multiplexer}.c
-Last command / observed result / hardware or simulation / log path: `insmod e80211.ko selftest=1` on Pi -> 6/6 link-engine self-tests PASS (handshake, request/response, OUT_OF_BUFFERS same-seq retry, INCORRECT_SEQUENCE resync, notification+ACK+port-exclusivity, seq wrap); userspace suite 287 checks PASS / hardware (Pi) over mock transport / this session
-Blocker and exact evidence that would resolve it: M2 UART-profile firmware needs a J-Link reflash (J-Link on dev machine SN 852000646; board is at the Pi) — physical-access dependency to flag. GET_WIFI_VERSION (id 7) returns empty on firmware (nrf_wifi NET_REQUEST_WIFI_VERSION unimplemented) — recorded missing primitive, not a host blocker.
-Next command and expected output: M2 — read ADR 0004 + architecture.md, write e80211_usb.c (USB CDC ACM transport on the transport API), build on Pi, unbind stock cdc_acm + bind native driver, run type7/enum/version gates.
+Peer board / firmware SHA or image ID / NCS version / route profile: nRF7002 DK / build-notfm (no TF-M) from b26bf3eca4 source / NCS v3.4.3 + Zephyr 4.4.2 / USB CDC ACM profile; board NOW bound to native e80211_usb (was stock cdc_acm /dev/ttyACM0)
+Transport / physical identity / peer ifindex / negotiated mask: native USB CDC ACM (e80211_usb, ctrl intf 1-1.1:1.0 + data 1-1.1:1.1) / peer ifindex 1 (wlan0, MTU 1500, mac 62:34:56:78:9a:bc) / mask 0x019F
+Last working wire fixture / source symbol / regeneration command: native USB gates (dmesg): proto-version v1.2; enum wlan0 idx1 type1 mtu1500 mac 62:34:56:78:9a:bc; wifi-version present=1 0.0.0; PI query 17 00 00 00 -> 27 00 00 04 01 9f 01 NN; CRC32C "123456789"=0xE3069283
+Linux files changed / peer handler and proto variant: linux/ = Kbuild, Makefile, core.c, e80211_{types,crc,link,stream,pb,proto,bus,mock,usb}.{h,c}, e80211_transport.h, tests/; peer device/{wifi_mgmt_proxy,net_if_mgmt_proxy,multiplexer}.c
+Last command / observed result / hardware or simulation / log path: unbind cdc_acm + bind e80211_usb on Pi -> "link up (proto v1 mask 0x019f next seq 3)" + gates proto-version v1.2 / enum wlan0 / wifi-version 0.0.0 PASS / hardware (real nRF7002 DK, native USB) / this session
+Blocker and exact evidence that would resolve it: M2 UART-profile firmware needs a J-Link reflash (J-Link on dev machine SN 852000646; board at the Pi) — physical access, user decision. GET_WIFI_VERSION (id 7) returns present=1 but 0.0.0 (nrf_wifi NET_REQUEST_WIFI_VERSION unimplemented) — recorded missing primitive, not a host blocker.
+Next command and expected output: M3 — cfg80211 wiphy/netdev registration + wildcard scan over the native USB transport (register wiphy, netdev MTU 1500, scan_start -> cfg80211_scan_done with fabricated bss); UART bus parity deferred to J-Link access.
 ```
 
 ## M0 evidence (2026-12-09)
@@ -70,9 +70,23 @@ against the handoff §3 protoc fixtures + the cli_test enumeration reference.
   OUT_OF_BUFFERS same-seq retry, INCORRECT_SEQUENCE resync+retry, notification
   dispatch + host-ACK + port exclusivity, seq wrap 15→0.
 
-## M2 (next)
+## M2 USB complete (2026-12-09)
 
-Native USB CDC ACM backend (composite-aware; claims the protocol function as a
-unit per ADR 0005 D4, stock cdc_acm for CLI preflight then handoff) + serdev
-UART backend + UART-profile firmware. Per-bus gates: type 7 handshake + type 2
-enumeration + type 0 version on EACH bus.
+Native USB CDC ACM backend (`e80211_usb.c`) validated on the real nRF7002 DK:
+
+- **Composite claim** (ADR 0005 D4): binds the control interface (1-1.1:1.0),
+  claims the CDC-Data sibling (1-1.1:1.1) as a unit — stock cdc_acm unbound,
+  no tty (raw bulk transport, R7).
+- **CDC line-init** (DTR/RTT + line coding) replicates what the cdc_acm tty
+  did in M0; bulk IN/OUT URBs -> stream assembler -> link engine.
+- **On-board gates** (dmesg): `link up (proto v1, mask 0x019f, next seq 3)`;
+  proto-version **v1.2**; enum **wlan0 idx1 type1 mtu1500 mac
+  62:34:56:78:9a:bc**; wifi-version present=1 **0.0.0** (firmware primitive
+  zeroed — the recorded M0 missing-primitive; round-trips fine).
+- **Build**: `e80211.ko` links clean (W=1, no warnings); stream/proto/pb
+  objects added to Kbuild (the USB driver pulls them in).
+
+**M2 UART (blocked):** serdev UART backend + UART-profile firmware needs a
+J-Link reflash; the J-Link is on the dev machine (SN 852000646) and the board
+is at the Pi — a physical-access dependency for the user. UART-bus parity
+(type7 / enum / version) is deferred until then.

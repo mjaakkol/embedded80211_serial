@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * embedded80211 Linux host — driver core / module skeleton (M1).
+ * embedded80211 Linux host — driver core / module skeleton.
  *
- * Build-and-load skeleton + CRC-32C self-check, plus the M1 link-engine
- * self-test over the in-memory mock transport (enabled with `selftest=1`;
- * insmod fails if any check fails). It grows into the driver core (transport
- * lifecycle, port claims, cfg80211/netdev ownership) in M2/M3.
+ * CRC-32C self-check, the native USB CDC-ACM transport registration (M2),
+ * and the M1 link-engine self-test over the in-memory mock (`selftest=1`).
+ * Grows into the cfg80211 driver core (wiphy/netdev ownership) in M3.
  */
 #include <linux/module.h>
 #include <linux/kernel.h>
@@ -13,6 +12,7 @@
 
 #include "e80211_crc.h"
 #include "e80211_mock.h"
+#include "e80211_usb.h"
 
 #define E80211_CRC_CHECK_WANT 0xE3069283u
 
@@ -27,21 +27,34 @@ static int __init e80211_init(void)
 		'1', '2', '3', '4', '5', '6', '7', '8', '9'
 	};
 	u32 crc = e80211_crc32c(check, sizeof(check));
+	int rc;
 
-	pr_info("embedded80211 linux host: skeleton loaded; CRC32C(\"123456789\")=0x%08x (%s)\n",
+	pr_info("embedded80211 linux host: CRC32C(\"123456789\")=0x%08x (%s)\n",
 		crc, crc == E80211_CRC_CHECK_WANT ? "match" : "MISMATCH");
 	if (crc != E80211_CRC_CHECK_WANT)
 		return -EINVAL;
 
-	if (selftest)
-		return e80211_mock_selftest();
+	rc = e80211_usb_init();
+	if (rc) {
+		pr_err("embedded80211: USB transport registration failed %d\n",
+		       rc);
+		return rc;
+	}
 
+	if (selftest) {
+		rc = e80211_mock_selftest();
+		if (rc) {
+			e80211_usb_exit();
+			return rc;
+		}
+	}
 	return 0;
 }
 
 static void __exit e80211_exit(void)
 {
-	pr_info("embedded80211 linux host: skeleton unloaded\n");
+	e80211_usb_exit();
+	pr_info("embedded80211 linux host: unloaded\n");
 }
 
 module_init(e80211_init);
@@ -50,4 +63,4 @@ module_exit(e80211_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("embedded80211 contributors");
 MODULE_DESCRIPTION("cfg80211_serial Linux host for the embedded80211 radio co-processor");
-MODULE_VERSION("0.1");
+MODULE_VERSION("0.2");

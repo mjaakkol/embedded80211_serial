@@ -14,5 +14,9 @@ e80211-y += core.o
 e80211-y += e80211_crc.o
 e80211-y += e80211_bus.o
 e80211-y += e80211_mock.o
+e80211-y += e80211_usb.o
+e80211-y += e80211_stream.o
+e80211-y += e80211_proto.o
+e80211-y += e80211_pb.o
 
 ccflags-y := -Wall -I$(src)
