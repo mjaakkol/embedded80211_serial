@@ -170,4 +170,56 @@ struct e80211_scan_done {
 int e80211_req_scan(u8 *buf, size_t cap, size_t *out_len, u32 iface_index);
 int e80211_decode_scan_done(const u8 *data, size_t len,
 			    struct e80211_scan_done *out);
+
+/* ---- Join (M4) ------------------------------------------------------
+ * wifi.proto WifiConnectRequest / WifiDisconnectRequest plus the
+ * ConnectResultEvent / DisconnectResultEvent notifications. Join mirrors
+ * the scan flow: a WifiMgmtRequest carries the request, the peer answers
+ * with a WifiStatusResponse (initiation ack), then emits a result event
+ * inside a WifiMgmtNotification. */
+#define E80211_SSID_MAX		32u	/* Zephyr wifi_connect_req_params.ssid */
+#define E80211_PSK_MAX		64u	/* WEP hex max; PSK passphrase 8-63 */
+
+/* WifiSecurityType (wifi.proto) values the driver selects. */
+#define E80211_SEC_NONE		1u	/* WIFI_SECURITY_TYPE_NONE (open) */
+#define E80211_SEC_PSK		3u	/* WIFI_SECURITY_TYPE_PSK (WPA2-PSK) */
+
+/* Parameters for e80211_req_connect. Optional fields are omitted from the
+ * wire when their length is 0; open networks set security_type to
+ * E80211_SEC_NONE and leave psk NULL. */
+struct e80211_connect_params {
+	u32		iface_index;
+	const u8	*ssid;
+	size_t		ssid_len;
+	u32		security_type;	/* WifiSecurityType */
+	const u8	*psk;
+	size_t		psk_len;
+	const u8	*bssid;		/* optional directed connect */
+	size_t		bssid_len;
+};
+
+/* Decoded ConnectResultEvent (WifiEvent.connect_result_event = field 3).
+ * present is set when the event arm is found; status defaults to 0
+ * (success) because proto3 elides the int32 when it is zero. */
+struct e80211_connect_result {
+	int	present;
+	s32	status;			/* 0 = success, <0 Zephyr errno */
+};
+
+/* Decoded DisconnectResultEvent (WifiEvent.disconnect_result_event = 4). */
+struct e80211_disconnect_result {
+	int	present;
+	int	initiated_by_user;	/* local request vs link loss */
+	int	reason_code_present;
+	u32	reason_code;		/* WLAN reason code, if present */
+};
+
+int e80211_req_connect(u8 *buf, size_t cap, size_t *out_len,
+		       const struct e80211_connect_params *p);
+int e80211_req_disconnect(u8 *buf, size_t cap, size_t *out_len,
+			  u32 iface_index);
+int e80211_decode_connect_result(const u8 *data, size_t len,
+				 struct e80211_connect_result *out);
+int e80211_decode_disconnect_result(const u8 *data, size_t len,
+				    struct e80211_disconnect_result *out);
 #endif /* E80211_PROTO_H */

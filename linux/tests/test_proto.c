@@ -296,6 +296,127 @@ static void test_roundtrip_scan_done(void)
 	CHECK_EQ(sd.n_results, 1, "1 result when omitted");
 }
 
+static void test_req_connect(void)
+{
+	u8 buf[128];
+	size_t len;
+	struct e80211_connect_params p;
+	/* WifiMgmtRequest{request_id=CONNECT(2), connect_req=WifiConnectRequest
+	 * {iface_index=1, ssid="lab", security_type=NONE(1)}} — open join:
+	 * 08 02 12 09 08 01 12 03 6c 61 62 18 01. */
+	static const u8 want[] = {
+		0x08, 0x02,				/* request_id = CONNECT */
+		0x12, 0x09,				/* connect_req (f2), len 9 */
+		0x08, 0x01,				/*  iface_index = 1 */
+		0x12, 0x03, 'l', 'a', 'b',		/*  ssid = "lab" */
+		0x18, 0x01,				/*  security_type = NONE */
+	};
+
+	memset(&p, 0, sizeof(p));
+	p.iface_index = 1;
+	p.ssid = (const u8 *)"lab";
+	p.ssid_len = 3;
+	p.security_type = E80211_SEC_NONE;
+
+	CHECK_EQ(e80211_req_connect(buf, sizeof(buf), &len, &p), 0, "enc");
+	CHECK_EQ(len, sizeof(want), "len 13");
+	CHECK_BUF(buf, want, sizeof(want), "== open connect bytes");
+}
+
+static void test_req_disconnect(void)
+{
+	u8 buf[16];
+	size_t len;
+	/* WifiMgmtRequest{request_id=DISCONNECT(3),
+	 * disconnect_req=WifiDisconnectRequest{iface_index=1}}
+	 * == 08 03 1a 02 08 01. */
+	static const u8 want[6] = { 0x08, 0x03, 0x1a, 0x02, 0x08, 0x01 };
+
+	CHECK_EQ(e80211_req_disconnect(buf, sizeof(buf), &len, 1), 0, "enc");
+	CHECK_EQ(len, 6, "len 6");
+	CHECK_BUF(buf, want, 6, "== 08 03 1a 02 08 01");
+}
+
+static void test_roundtrip_connect_result(void)
+{
+	u8 cr[16], cr0[16], ev[32], ev0[32], notif[64];
+	struct pb_writer cw, cw0, ew, ew0, nw;
+	struct e80211_connect_result res;
+
+	/* ConnectResultEvent{status=-22}: int32 -> sign-extended varint. */
+	pb_winit(&cw, cr, sizeof(cr));
+	pb_wfield_varint(&cw, 1, (u64)(s32)-22);
+
+	/* ConnectResultEvent{} — status=0 elided (proto3 success path). */
+	pb_winit(&cw0, cr0, sizeof(cr0));
+
+	/* WifiEvent{iface_index=1, connect_result_event=3}. */
+	pb_winit(&ew, ev, sizeof(ev));
+	pb_wfield_u32(&ew, 1, 1);
+	pb_wfield_len(&ew, 3, cr, cw.len);
+
+	pb_winit(&ew0, ev0, sizeof(ev0));
+	pb_wfield_u32(&ew0, 1, 1);
+	pb_wfield_len(&ew0, 3, cr0, cw0.len);
+
+	/* WifiMgmtNotification{event=1: WifiEvent}. */
+	pb_winit(&nw, notif, sizeof(notif));
+	pb_wfield_len(&nw, 1, ev, ew.len);
+	CHECK_EQ(e80211_decode_connect_result(notif, nw.len, &res), 0, "decode");
+	CHECK(res.present, "present");
+	CHECK_EQ(res.status, -22, "status -22");
+
+	/* status omitted (success): still a connect_result event. */
+	pb_winit(&nw, notif, sizeof(notif));
+	pb_wfield_len(&nw, 1, ev0, ew0.len);
+	CHECK_EQ(e80211_decode_connect_result(notif, nw.len, &res), 0,
+		 "decode omit");
+	CHECK(res.present, "present when status omitted");
+	CHECK_EQ(res.status, 0, "status 0 when omitted");
+}
+
+static void test_roundtrip_disconnect_result(void)
+{
+	u8 dr[16], dr2[16], ev[32], ev2[32], notif[64];
+	struct pb_writer dw, dw2, ew, ew2, nw;
+	struct e80211_disconnect_result res;
+
+	/* DisconnectResultEvent{initiated_by_user=true, reason_code=1}. */
+	pb_winit(&dw, dr, sizeof(dr));
+	pb_wfield_u32(&dw, 1, 1);
+	pb_wfield_u32(&dw, 2, 1);
+
+	/* DisconnectResultEvent{initiated_by_user=true} — reason elided. */
+	pb_winit(&dw2, dr2, sizeof(dr2));
+	pb_wfield_u32(&dw2, 1, 1);
+
+	/* WifiEvent{iface_index=1, disconnect_result_event=4}. */
+	pb_winit(&ew, ev, sizeof(ev));
+	pb_wfield_u32(&ew, 1, 1);
+	pb_wfield_len(&ew, 4, dr, dw.len);
+
+	pb_winit(&ew2, ev2, sizeof(ev2));
+	pb_wfield_u32(&ew2, 1, 1);
+	pb_wfield_len(&ew2, 4, dr2, dw2.len);
+
+	pb_winit(&nw, notif, sizeof(notif));
+	pb_wfield_len(&nw, 1, ev, ew.len);
+	CHECK_EQ(e80211_decode_disconnect_result(notif, nw.len, &res), 0,
+		 "decode");
+	CHECK(res.present, "present");
+	CHECK(res.initiated_by_user, "initiated_by_user");
+	CHECK(res.reason_code_present, "reason present");
+	CHECK_EQ(res.reason_code, 1, "reason 1");
+
+	pb_winit(&nw, notif, sizeof(notif));
+	pb_wfield_len(&nw, 1, ev2, ew2.len);
+	CHECK_EQ(e80211_decode_disconnect_result(notif, nw.len, &res), 0,
+		 "decode omit");
+	CHECK(res.present, "present when reason omitted");
+	CHECK(res.initiated_by_user, "initiated_by_user when omitted");
+	CHECK(!res.reason_code_present, "reason absent when omitted");
+}
+
 int main(void)
 {
 	test_req_get_wifi_version();
@@ -309,6 +430,10 @@ int main(void)
 	test_unknown_field_skipped();
 	test_req_scan();
 	test_roundtrip_scan_done();
+	test_req_connect();
+	test_req_disconnect();
+	test_roundtrip_connect_result();
+	test_roundtrip_disconnect_result();
 	printf("test_proto: %d checks, %d failures -> %s\n",
 	       checks, failures, failures ? "FAIL" : "PASS");
 	return failures ? 1 : 0;

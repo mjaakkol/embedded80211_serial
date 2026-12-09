@@ -103,6 +103,9 @@ struct e80211_cfg80211 {
 	bool			scan_pending;
 	bool			scan_done_called;
 	struct delayed_work	scan_timeout;
+	/* Connect state (guarded by lock). */
+	bool			connect_pending;
+	u8			connect_bssid[6];
 };
 
 static void e80211_fill_channels(void)
@@ -210,11 +213,53 @@ static void e80211_scan_timeout_fn(struct work_struct *work)
 	e80211_scan_complete(cfg, true, NULL);
 }
 
+/* Complete a pending connect: ConnectResultEvent.status is a Zephyr errno;
+ * cfg80211 wants a WLAN status code (0 = success, else unspecified failure). */
+static void e80211_connect_complete(struct e80211_cfg80211 *cfg, s32 status)
+{
+	u8 bssid[6];
+	u16 wstatus;
+
+	mutex_lock(&cfg->lock);
+	if (!cfg->connect_pending) {
+		mutex_unlock(&cfg->lock);
+		return;
+	}
+	cfg->connect_pending = false;
+	memcpy(bssid, cfg->connect_bssid, 6);
+	mutex_unlock(&cfg->lock);
+
+	wstatus = (status == 0) ? 0 : 1;
+	cfg80211_connect_result(cfg->ndev, bssid, NULL, 0, NULL, 0, wstatus,
+				GFP_KERNEL);
+	if (wstatus == 0)
+		netif_carrier_on(cfg->ndev);
+}
+
 /* WIFI_MGMT port handler: async WifiEvent notifications (scan_done). */
 static void e80211_mgmt_event(const u8 *payload, size_t len, void *user)
 {
 	struct e80211_cfg80211 *cfg = user;
 	struct e80211_scan_done *sd;
+	struct e80211_connect_result cr;
+	struct e80211_disconnect_result dr;
+
+	/* Connect result completes the association. */
+	if (e80211_decode_connect_result(payload, len, &cr) == 0 &&
+	    cr.present) {
+		e80211_connect_complete(cfg, cr.status);
+		return;
+	}
+	/* Disconnect result (local request or link loss). */
+	if (e80211_decode_disconnect_result(payload, len, &dr) == 0 &&
+	    dr.present) {
+		u16 reason = dr.reason_code_present ? (u16)dr.reason_code : 3;
+
+		netif_carrier_off(cfg->ndev);
+		cfg80211_disconnected(cfg->ndev, reason, NULL, 0,
+				      dr.initiated_by_user, GFP_KERNEL);
+		return;
+	}
 
 	/* Heap-allocate: scan_done holds the result array (avoids a ~2 KiB
 	 * stack frame in the RX workqueue). */
@@ -248,6 +293,23 @@ static int e80211_scan_response_filter(const u8 *payload, size_t len,
 	if (field != 1 || wire != 0 || pb_rvarint(&r, &vv))
 		return 0;
 	return vv == E80211_REQ_SCAN;
+}
+
+/* Match a WifiMgmtResponse echoing request_id == (uintptr_t)user; used for
+ * the CONNECT/DISCONNECT roundtrips (scan uses its dedicated filter). */
+static int e80211_req_id_filter(const u8 *payload, size_t len, void *user)
+{
+	struct pb_reader r;
+	u32 field, wire;
+	u64 vv;
+	u64 want = (u64)(uintptr_t)user;
+
+	pb_rinit(&r, payload, len);
+	if (pb_rtag(&r, &field, &wire))
+		return 0;
+	if (field != 1 || wire != 0 || pb_rvarint(&r, &vv))
+		return 0;
+	return vv == want;
 }
 
 static int e80211_cfg80211_scan(struct wiphy *wiphy,
@@ -298,6 +360,93 @@ err:
 	return rc;
 }
 
+/* cfg80211 .connect: send WifiConnectRequest (CONNECT). The status response
+ * acks initiation; ConnectResultEvent (via the WIFI_MGMT handler) completes
+ * the association. Open networks only for now — the WPA2/WPA3 credential
+ * mapping (cfg80211 crypto.psk PMK <-> WifiConnectRequest.psk passphrase,
+ * ADR 0006) is not wired; private networks return -EOPNOTSUPP. */
+static int e80211_cfg80211_connect(struct wiphy *wiphy,
+				   struct net_device *dev,
+				   struct cfg80211_connect_params *sme)
+{
+	struct e80211_cfg80211 *cfg = wiphy_priv(wiphy);
+	struct e80211_connect_params p;
+	u8 req[96], resp[64];
+	size_t req_len, resp_len;
+	int rc;
+
+	(void)dev;
+	if (sme->privacy)
+		return -EOPNOTSUPP;	/* WPA2/WPA3 credentials: ADR 0006 */
+
+	memset(&p, 0, sizeof(p));
+	p.iface_index = cfg->peer_ifindex;
+	p.ssid = sme->ssid;
+	p.ssid_len = sme->ssid_len;
+	p.security_type = E80211_SEC_NONE;
+	if (sme->bssid) {
+		p.bssid = sme->bssid;
+		p.bssid_len = 6;
+	}
+
+	mutex_lock(&cfg->lock);
+	if (cfg->connect_pending) {
+		mutex_unlock(&cfg->lock);
+		return -EBUSY;
+	}
+	cfg->connect_pending = true;
+	if (sme->bssid)
+		memcpy(cfg->connect_bssid, sme->bssid, 6);
+	else
+		memset(cfg->connect_bssid, 0, sizeof(cfg->connect_bssid));
+	mutex_unlock(&cfg->lock);
+
+	if (e80211_req_connect(req, sizeof(req), &req_len, &p) != 0) {
+		rc = -EIO;
+		goto err;
+	}
+	resp_len = sizeof(resp);
+	rc = e80211_bus_request(cfg->bus, E80211_WIFI_MGMT, req, req_len,
+				resp, &resp_len, 5000, e80211_req_id_filter,
+				(void *)(uintptr_t)E80211_REQ_CONNECT);
+	if (rc != 0)
+		goto err;
+	return 0;	/* ConnectResultEvent completes the association */
+
+err:
+	mutex_lock(&cfg->lock);
+	cfg->connect_pending = false;
+	mutex_unlock(&cfg->lock);
+	return rc;
+}
+
+/* cfg80211 .disconnect: send WifiDisconnectRequest (DISCONNECT). Returns 0
+ * when initiation is accepted; the DisconnectResultEvent (via the handler)
+ * then reports completion with cfg80211_disconnected. A send failure returns
+ * the error so cfg80211 knows initiation did not happen. */
+static int e80211_cfg80211_disconnect(struct wiphy *wiphy,
+				      struct net_device *dev,
+				      u16 reason_code)
+{
+	struct e80211_cfg80211 *cfg = wiphy_priv(wiphy);
+	u8 req[16], resp[64];
+	size_t req_len, resp_len;
+	int rc;
+
+	(void)dev;
+	(void)reason_code;	/* not carried in WifiDisconnectRequest */
+
+	if (e80211_req_disconnect(req, sizeof(req), &req_len,
+				  cfg->peer_ifindex) != 0)
+		return -EIO;
+
+	resp_len = sizeof(resp);
+	rc = e80211_bus_request(cfg->bus, E80211_WIFI_MGMT, req, req_len,
+				resp, &resp_len, 5000, e80211_req_id_filter,
+				(void *)(uintptr_t)E80211_REQ_DISCONNECT);
+	return rc;
+}
+
 static void e80211_cfg80211_abort_scan(struct wiphy *wiphy,
 				       struct wireless_dev *wdev)
 {
@@ -311,6 +460,8 @@ static void e80211_cfg80211_abort_scan(struct wiphy *wiphy,
 static const struct cfg80211_ops e80211_cfg80211_ops = {
 	.scan		= e80211_cfg80211_scan,
 	.abort_scan	= e80211_cfg80211_abort_scan,
+	.connect	= e80211_cfg80211_connect,
+	.disconnect	= e80211_cfg80211_disconnect,
 };
 
 /* ---- netdev ops (data path is M4; stubs keep the netdev sane) ---- */

@@ -536,3 +536,189 @@ int e80211_decode_scan_done(const u8 *data, size_t len,
 	}
 	return 0;
 }
+
+/* ------------------------------------------------------------------ */
+/* Join (M4): CONNECT / DISCONNECT requests + result event decode      */
+/* ------------------------------------------------------------------ */
+
+int e80211_req_connect(u8 *buf, size_t cap, size_t *out_len,
+		       const struct e80211_connect_params *p)
+{
+	u8 subbuf[128];
+	struct pb_writer sub, w;
+	int rc;
+
+	/* WifiConnectRequest{iface_index=1, ssid=2, security_type=3,
+	 * psk=4, bssid=9}; optional fields omitted when empty. */
+	pb_winit(&sub, subbuf, sizeof(subbuf));
+	rc = pb_wfield_u32(&sub, 1, p->iface_index);
+	if (rc)
+		return rc;
+	rc = pb_wfield_len(&sub, 2, p->ssid, p->ssid_len);
+	if (rc)
+		return rc;
+	rc = pb_wfield_u32(&sub, 3, p->security_type);
+	if (rc)
+		return rc;
+	if (p->psk_len) {
+		rc = pb_wfield_len(&sub, 4, p->psk, p->psk_len);
+		if (rc)
+			return rc;
+	}
+	if (p->bssid_len) {
+		rc = pb_wfield_len(&sub, 9, p->bssid, p->bssid_len);
+		if (rc)
+			return rc;
+	}
+
+	pb_winit(&w, buf, cap);
+	rc = pb_wfield_varint(&w, 1, E80211_REQ_CONNECT);	/* request_id */
+	if (rc)
+		return rc;
+	rc = pb_wfield_len(&w, E80211_WREQ_CONNECT, subbuf, sub.len);
+	if (rc)
+		return rc;
+	*out_len = w.len;
+	return w.overflow ? -1 : 0;
+}
+
+int e80211_req_disconnect(u8 *buf, size_t cap, size_t *out_len,
+			  u32 iface_index)
+{
+	u8 subbuf[8];
+	struct pb_writer sub, w;
+	int rc;
+
+	/* WifiDisconnectRequest{iface_index=1}. */
+	pb_winit(&sub, subbuf, sizeof(subbuf));
+	rc = pb_wfield_u32(&sub, 1, iface_index);
+	if (rc)
+		return rc;
+
+	pb_winit(&w, buf, cap);
+	rc = pb_wfield_varint(&w, 1, E80211_REQ_DISCONNECT);	/* request_id */
+	if (rc)
+		return rc;
+	rc = pb_wfield_len(&w, E80211_WREQ_DISCONNECT, subbuf, sub.len);
+	if (rc)
+		return rc;
+	*out_len = w.len;
+	return w.overflow ? -1 : 0;
+}
+
+/* Parse WifiMgmtNotification{event=1 -> WifiEvent{oneof arm}} and return the
+ * submessage of the requested oneof arm. *present is 0 when the arm is absent
+ * (a well-formed notification carrying a different event). Returns 0 on
+ * success (arm found or absent), -1 on malformed input. */
+static int parse_wifi_event_arm(const u8 *data, size_t len, u32 arm,
+				const u8 **arm_d, size_t *arm_n, int *present)
+{
+	struct pb_reader r, ev;
+	u32 field, wire;
+	const u8 *d;
+	size_t n;
+
+	*present = 0;
+	pb_rinit(&r, data, len);
+	while (!pb_reof(&r)) {
+		if (pb_rtag(&r, &field, &wire))
+			return -1;
+		if (field != 1 || wire != 2) {	/* WifiMgmtNotification.event */
+			if (pb_rskip(&r, wire))
+				return -1;
+			continue;
+		}
+		if (pb_rbytes(&r, &d, &n))
+			return -1;
+		pb_rinit(&ev, d, n);		/* WifiEvent */
+		while (!pb_reof(&ev)) {
+			u32 ef, ew;
+
+			if (pb_rtag(&ev, &ef, &ew))
+				return -1;
+			if (ef == arm && ew == 2) {
+				if (pb_rbytes(&ev, arm_d, arm_n))
+					return -1;
+				*present = 1;
+				return 0;
+			}
+			if (pb_rskip(&ev, ew))
+				return -1;
+		}
+	}
+	return 0;
+}
+
+int e80211_decode_connect_result(const u8 *data, size_t len,
+				 struct e80211_connect_result *out)
+{
+	struct pb_reader s;
+	u32 field, wire;
+	u64 vv;
+	const u8 *d;
+	size_t n;
+	int present;
+
+	memset(out, 0, sizeof(*out));
+	if (parse_wifi_event_arm(data, len, 3, &d, &n, &present))
+		return -1;
+	out->present = present;
+	if (!present)
+		return 0;
+	/* ConnectResultEvent{int32 status=1}; proto3 elides status==0. */
+	pb_rinit(&s, d, n);
+	while (!pb_reof(&s)) {
+		if (pb_rtag(&s, &field, &wire))
+			return -1;
+		if (field == 1) {
+			if (pb_rvarint(&s, &vv))
+				return -1;
+			out->status = (s32)vv;
+		} else if (pb_rskip(&s, wire)) {
+			return -1;
+		}
+	}
+	return 0;
+}
+
+int e80211_decode_disconnect_result(const u8 *data, size_t len,
+				    struct e80211_disconnect_result *out)
+{
+	struct pb_reader s;
+	u32 field, wire;
+	u64 vv;
+	const u8 *d;
+	size_t n;
+	int present;
+
+	memset(out, 0, sizeof(*out));
+	if (parse_wifi_event_arm(data, len, 4, &d, &n, &present))
+		return -1;
+	out->present = present;
+	if (!present)
+		return 0;
+	/* DisconnectResultEvent{initiated_by_user=1, reason_code=2}. */
+	pb_rinit(&s, d, n);
+	while (!pb_reof(&s)) {
+		if (pb_rtag(&s, &field, &wire))
+			return -1;
+		switch (field) {
+		case 1:
+			if (pb_rvarint(&s, &vv))
+				return -1;
+			out->initiated_by_user = vv ? 1 : 0;
+			break;
+		case 2:
+			if (pb_rvarint(&s, &vv))
+				return -1;
+			out->reason_code_present = 1;
+			out->reason_code = (u32)vv;
+			break;
+		default:
+			if (pb_rskip(&s, wire))
+				return -1;
+			break;
+		}
+	}
+	return 0;
+}
