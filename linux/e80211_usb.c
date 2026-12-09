@@ -26,6 +26,7 @@
 #include "e80211_link.h"
 #include "e80211_transport.h"
 #include "e80211_proto.h"
+#include "e80211_cfg80211.h"
 
 #define E80211_USB_VID		0x2fe3	/* NordicSemiconductor */
 #define E80211_USB_PID		0x0001	/* acm-nrf7002dk */
@@ -55,6 +56,7 @@ struct e80211_usb {
 	struct e80211_transport t;
 	struct e80211_bus	*bus;
 	const struct e80211_sink *sink;
+	struct e80211_cfg80211	*cfg80211;	/* M3 cfg80211 station */
 
 	struct e80211_stream	stream;	/* RX reassembly */
 	u8			*frame_buf;	/* E80211_MAX_FRAME */
@@ -343,6 +345,20 @@ static void usb_run_gates(struct e80211_usb *usb)
 					nr.ifaces[i].mac_address[3],
 					nr.ifaces[i].mac_address[4],
 					nr.ifaces[i].mac_address[5]);
+			/* M3: bring up the cfg80211 station for the first
+			 * Wi-Fi interface the peer enumerated. */
+			if (nr.n_ifaces > 0) {
+				usb->cfg80211 = e80211_cfg80211_register(
+					bus, nr.ifaces[0].mac_address,
+					nr.ifaces[0].index);
+				if (IS_ERR(usb->cfg80211)) {
+					pr_err("e80211-usb: cfg80211 register failed %ld\n",
+					       PTR_ERR(usb->cfg80211));
+					usb->cfg80211 = NULL;
+				}
+			} else {
+				pr_warn("e80211-usb: no Wi-Fi iface on peer\n");
+			}
 		} else {
 			pr_err("e80211-usb gate enum: rc=%d\n", rc);
 		}
@@ -460,10 +476,18 @@ static void e80211_usb_disconnect(struct usb_interface *intf)
 {
 	struct e80211_usb *usb = usb_get_intfdata(intf);
 
-	if (!usb)
+	/* The data interface is claimed and shares this context; only the
+	 * control interface (the probed owner) may tear it down. Without
+	 * this guard, disconnect() re-entered for the claimed data interface
+	 * (via release_interface below, or the core during deregistration)
+	 * would free the shared context and URBs a second time. */
+	if (!usb || intf != usb->ctrl_intf)
 		return;
 	usb_set_intfdata(intf, NULL);
 	usb->disconnected = true;
+	/* Tear down the cfg80211 station before the bus: releases the
+	 * WIFI_MGMT handler and unregisters the netdev/wiphy. */
+	e80211_cfg80211_unregister(usb->cfg80211);
 	/* bus_destroy -> bus_close -> transport stop: kills URBs, cancels
 	 * the RX work, drains callbacks. */
 	e80211_bus_destroy(usb->bus);

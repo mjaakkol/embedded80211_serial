@@ -7,16 +7,16 @@ and run **on the Pi only**, never on the development machine.
 ## Resume block
 
 ```text
-Project SHA / branch / dirty files: 5889b7d90d (master: M0+M1) + M2 USB native driver committed this session
-Current milestone / next unchecked acceptance criterion: M0 DONE, M1 DONE, M2-USB DONE (native USB CDC ACM driver on the real board: handshake + type7/enum/version gates PASS). M2-UART BLOCKED (J-Link physical access — user). M3 NEXT: cfg80211 wiphy/netdev + wildcard scan (USB bus actionable now; UART bus parity when J-Link is available).
+Project SHA / branch / dirty files: master; this session commits M3 (cfg80211 station + wildcard scan + USB-teardown/scan-decoder fixes) atop M0+M1 (5889b7d), M2-USB (852bc61), M3-scan-codec (b5f3425); tree clean post-commit
+Current milestone / next unchecked acceptance criterion: M0 DONE, M1 DONE, M2-USB DONE, M3 DONE (cfg80211 wiphy/netdev station + wildcard scan on the real board: iw dev shows wlan1 type managed; iw dev wlan1 scan lists 2.4+5 GHz BSS with SSID/channel/RSSI from firmware scan_done). M2-UART BLOCKED (J-Link physical access — user). M4 NEXT: open join + WIFI_DATA path + power-save + regulatory + WPA2 + HCI.
 Pi model / uname -r / header package / module vermagic: Raspberry Pi 4 Model B Rev 1.4 (8 GB, Debian 13 trixie) / 6.18.65+rpt-rpi-v8 / linux-headers-6.18.65-1+rpt1 / e80211.ko vermagic = "6.18.65+rpt-rpi-v8 SMP preempt mod_unload modversions aarch64"
 Peer board / firmware SHA or image ID / NCS version / route profile: nRF7002 DK / build-notfm (no TF-M) from b26bf3eca4 source / NCS v3.4.3 + Zephyr 4.4.2 / USB CDC ACM profile; board NOW bound to native e80211_usb (was stock cdc_acm /dev/ttyACM0)
 Transport / physical identity / peer ifindex / negotiated mask: native USB CDC ACM (e80211_usb, ctrl intf 1-1.1:1.0 + data 1-1.1:1.1) / peer ifindex 1 (wlan0, MTU 1500, mac 62:34:56:78:9a:bc) / mask 0x019F
 Last working wire fixture / source symbol / regeneration command: native USB gates (dmesg): proto-version v1.2; enum wlan0 idx1 type1 mtu1500 mac 62:34:56:78:9a:bc; wifi-version present=1 0.0.0; PI query 17 00 00 00 -> 27 00 00 04 01 9f 01 NN; CRC32C "123456789"=0xE3069283
-Linux files changed / peer handler and proto variant: linux/ = Kbuild, Makefile, core.c, e80211_{types,crc,link,stream,pb,proto,bus,mock,usb}.{h,c}, e80211_transport.h, tests/; peer device/{wifi_mgmt_proxy,net_if_mgmt_proxy,multiplexer}.c
-Last command / observed result / hardware or simulation / log path: unbind cdc_acm + bind e80211_usb on Pi -> "link up (proto v1 mask 0x019f next seq 3)" + gates proto-version v1.2 / enum wlan0 / wifi-version 0.0.0 PASS / hardware (real nRF7002 DK, native USB) / this session
+Linux files changed / peer handler and proto variant: linux/ = Kbuild, Makefile, core.c, e80211_{types,crc,link,stream,pb,proto,bus,mock,usb,cfg80211}.{h,c}, e80211_transport.h, tests/; peer device/{wifi_mgmt_proxy,net_if_mgmt_proxy,multiplexer}.c
+Last command / observed result / hardware or simulation / log path: iw dev wlan1 scan on Pi -> firmware WifiMgmtResponse request_id=4 "Scan initiated" then batched WifiMgmtNotification scan_done (32 results) -> cfg80211_inform_bss -> iw scan lists BSS (2.4+5 GHz, SSID/channel/RSSI) / hardware (real nRF7002 DK, native USB) / this session
 Blocker and exact evidence that would resolve it: M2 UART-profile firmware needs a J-Link reflash (J-Link on dev machine SN 852000646; board at the Pi) — physical access, user decision. GET_WIFI_VERSION (id 7) returns present=1 but 0.0.0 (nrf_wifi NET_REQUEST_WIFI_VERSION unimplemented) — recorded missing primitive, not a host blocker.
-Next command and expected output: M3 — cfg80211 wiphy/netdev registration + wildcard scan over the native USB transport (register wiphy, netdev MTU 1500, scan_start -> cfg80211_scan_done with fabricated bss); UART bus parity deferred to J-Link access.
+Next command and expected output: M4 — open join (WifiConnectRequest/DisconnectRequest) + WIFI_DATA frame path <-> netdev + power-save/regulatory/WPA2-PSK/HCI; expect association, DHCP IP, ICMP through the co-processor. UART-bus parity deferred to J-Link access.
 ```
 
 ## M0 evidence (2026-12-09)
@@ -90,3 +90,32 @@ Native USB CDC ACM backend (`e80211_usb.c`) validated on the real nRF7002 DK:
 J-Link reflash; the J-Link is on the dev machine (SN 852000646) and the board
 is at the Pi — a physical-access dependency for the user. UART-bus parity
 (type7 / enum / version) is deferred until then.
+
+## M3 complete (2026-12-09)
+
+cfg80211 full-MAC station (`e80211_cfg80211.{h,c}`) + wildcard scan, validated
+on the real nRF7002 DK over native USB:
+
+- **Station**: one wiphy (`type managed`) + one Ethernet netdev (MTU 1500,
+  peer-enumerated MAC), registered on link-up after NET_IF enum. `iw dev` ->
+  `phy#1 / Interface wlan1 / type managed`.
+- **Wildcard scan**: `.scan` -> `WifiScanRequest{iface_index}` (params absent)
+  -> firmware `"Scan initiated"` -> batched `WifiMgmtNotification` scan_done ->
+  `cfg80211_inform_bss` per result (SSID element) -> `cfg80211_scan_done`
+  exactly once (event / 20 s timeout / teardown). `iw dev wlan1 scan` lists BSS
+  across 2.4 GHz + 5 GHz with SSID / channel / RSSI.
+- **Decoder fix**: scan_done payload is `WifiMgmtNotification{event:
+  WifiEvent{iface_index, scan_done_event}}`; the driver decoded a bare
+  `WifiEvent` (missed the wrapper), and proto3 elides `status==0` (a successful
+  scan carries no status field). Fixed + unit-tested (test_proto 74).
+- **Bands/rates**: 2.4 GHz CCK(1/2/5.5/11)+OFDM(6-54), 5 GHz OFDM(6-54); the
+  mandatory set satisfies cfg80211 `set_mandatory_flags_band()` (no WARN).
+- **USB teardown fix**: `disconnect()` fired for both the probed control and
+  the claimed data interface (claim stores the shared context in the data
+  intf's drvdata; `usb_driver_release_interface` re-enters disconnect) ->
+  double-free of URBs/context -> slab corruption -> host hang. Only the control
+  interface tears down now.
+- **`.scan` error path**: on a non-zero return cfg80211 frees the request
+  itself; the driver no longer calls `cfg80211_scan_done` there.
+- Build clean (`W=1`, no warnings); userspace suites green (test_link 53,
+  test_stream 42, test_pb 137, test_proto 74).

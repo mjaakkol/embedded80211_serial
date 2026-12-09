@@ -465,49 +465,72 @@ static int decode_scan_result(const u8 *d, size_t n,
 int e80211_decode_scan_done(const u8 *data, size_t len,
 			    struct e80211_scan_done *out)
 {
-	struct pb_reader r, s;
+	struct pb_reader r, ev, s;
 	u32 field, wire;
 	u64 vv;
 	const u8 *d;
 	size_t n;
 
 	memset(out, 0, sizeof(*out));
+	/* The WIFI_MGMT notification payload is a WifiMgmtNotification:
+	 *   WifiMgmtNotification { WifiEvent event = 1; }
+	 *   WifiEvent { uint32 iface_index = 1;
+	 *               oneof event_data { ScanDoneEvent scan_done_event = 2; ... } }
+	 *   ScanDoneEvent { int32 status = 1;   // proto3 omits it when 0
+	 *                   repeated WifiScanResult all_results = 2; }
+	 * status_present marks a ScanDoneEvent as present, so a successful
+	 * scan (status elided == 0) still completes rather than timing out.
+	 */
 	pb_rinit(&r, data, len);
 	while (!pb_reof(&r)) {
 		if (pb_rtag(&r, &field, &wire))
 			return -1;
-		if (field != 2) {		/* only scan_done_event matters */
+		if (field != 1 || wire != 2) {	/* only event (WifiEvent) */
 			if (pb_rskip(&r, wire))
 				return -1;
 			continue;
 		}
 		if (pb_rbytes(&r, &d, &n))
 			return -1;
-		pb_rinit(&s, d, n);
-		while (!pb_reof(&s)) {
-			u32 sf, sw;
+		pb_rinit(&ev, d, n);
+		while (!pb_reof(&ev)) {
+			u32 ef, ew;
 
-			if (pb_rtag(&s, &sf, &sw))
+			if (pb_rtag(&ev, &ef, &ew))
 				return -1;
-			if (sf == 1) {		/* status */
-				if (pb_rvarint(&s, &vv))
+			if (ef != 2) {		/* iface_index / other oneof arms */
+				if (pb_rskip(&ev, ew))
 					return -1;
-				out->status = (s32)vv;
-				out->status_present = 1;
-			} else if (sf == 2) {	/* all_results (repeated) */
-				const u8 *nd;
-				size_t nn;
+				continue;
+			}
+			if (pb_rbytes(&ev, &d, &n))
+				return -1;
+			out->status_present = 1;	/* ScanDoneEvent present */
+			pb_rinit(&s, d, n);
+			while (!pb_reof(&s)) {
+				u32 sf, sw;
 
-				if (pb_rbytes(&s, &nd, &nn))
+				if (pb_rtag(&s, &sf, &sw))
 					return -1;
-				if (out->n_results < E80211_SCAN_MAX) {
-					if (decode_scan_result(nd, nn,
-					&out->results[out->n_results]))
+				if (sf == 1) {		/* status (optional) */
+					if (pb_rvarint(&s, &vv))
 						return -1;
-					out->n_results++;
+					out->status = (s32)vv;
+				} else if (sf == 2) {	/* all_results (repeated) */
+					const u8 *nd;
+					size_t nn;
+
+					if (pb_rbytes(&s, &nd, &nn))
+						return -1;
+					if (out->n_results < E80211_SCAN_MAX) {
+						if (decode_scan_result(nd, nn,
+								&out->results[out->n_results]))
+							return -1;
+						out->n_results++;
+					}
+				} else if (pb_rskip(&s, sw)) {
+					return -1;
 				}
-			} else if (pb_rskip(&s, sw)) {
-				return -1;
 			}
 		}
 	}

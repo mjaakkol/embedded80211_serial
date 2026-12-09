@@ -1,0 +1,445 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * cfg80211 station interface for the embedded80211 radio co-processor (M3).
+ * See e80211_cfg80211.h. Firmware owns scan/assoc/crypto; this ferries the
+ * wildcard SCAN request and turns the batched scan_done notification into
+ * cfg80211 BSS entries (minimal — no beacon/RSN IEs exist in the schema).
+ */
+#include <net/cfg80211.h>
+#include <linux/nl80211.h>
+#include <linux/netdevice.h>
+#include <linux/etherdevice.h>
+#include <linux/if_ether.h>
+#include <linux/slab.h>
+#include <linux/mutex.h>
+#include <linux/workqueue.h>
+#include <linux/errno.h>
+#include <linux/kernel.h>
+#include <linux/string.h>
+
+#include "e80211_cfg80211.h"
+#include "e80211_bus.h"
+#include "e80211_proto.h"
+#include "e80211_link.h"
+#include "e80211_pb.h"
+
+#define E80211_SCAN_TIMEOUT_MS	20000U
+
+#define E80211_N_CH_2G		14
+#define E80211_N_CH_5G		24
+
+/* 5 GHz channel numbers (UNII-1/2/2e/3), filled into e80211_chans_5g. */
+static const u32 e80211_ch5_nums[E80211_N_CH_5G] = {
+	36, 40, 44, 48, 52, 56, 60, 64,
+	100, 104, 108, 112, 116, 120, 124, 128,
+	132, 136, 140, 144, 149, 153, 157, 165
+};
+
+static struct ieee80211_channel e80211_chans_2g[E80211_N_CH_2G];
+static struct ieee80211_channel e80211_chans_5g[E80211_N_CH_5G];
+/* 2.4 GHz legacy rates: CCK (802.11b) 1/2/5.5/11 + OFDM (802.11g) 6-54
+ * Mbit/s. bitrate unit = 100 Kbps. cfg80211 set_mandatory_flags_band()
+ * counts down from want=7 across the CCK (10/20/55/110) and OFDM 60/120/240
+ * mandatory rates, so this full set lands on want=0 (no WARN). */
+static struct ieee80211_rate e80211_rates_2g[] = {
+	{ .bitrate = 10,  .hw_value = 0 },	/* 1.0 Mbit/s CCK */
+	{ .bitrate = 20,  .hw_value = 1 },	/* 2.0 Mbit/s CCK */
+	{ .bitrate = 55,  .hw_value = 2 },	/* 5.5 Mbit/s CCK */
+	{ .bitrate = 110, .hw_value = 3 },	/* 11.0 Mbit/s CCK */
+	{ .bitrate = 60,  .hw_value = 4 },	/* 6.0 Mbit/s OFDM */
+	{ .bitrate = 90,  .hw_value = 5 },	/* 9.0 Mbit/s OFDM */
+	{ .bitrate = 120, .hw_value = 6 },	/* 12.0 Mbit/s OFDM */
+	{ .bitrate = 180, .hw_value = 7 },	/* 18.0 Mbit/s OFDM */
+	{ .bitrate = 240, .hw_value = 8 },	/* 24.0 Mbit/s OFDM */
+	{ .bitrate = 360, .hw_value = 9 },	/* 36.0 Mbit/s OFDM */
+	{ .bitrate = 480, .hw_value = 10 },	/* 48.0 Mbit/s OFDM */
+	{ .bitrate = 540, .hw_value = 11 },	/* 54.0 Mbit/s OFDM */
+};
+
+/* 5 GHz legacy OFDM (802.11a) rates 6-54 Mbit/s; 60/120/240 satisfy the
+ * mandatory-A set (want -> 0). */
+static struct ieee80211_rate e80211_rates_5g[] = {
+	{ .bitrate = 60,  .hw_value = 0 },	/* 6.0 Mbit/s */
+	{ .bitrate = 90,  .hw_value = 1 },	/* 9.0 Mbit/s */
+	{ .bitrate = 120, .hw_value = 2 },	/* 12.0 Mbit/s */
+	{ .bitrate = 180, .hw_value = 3 },	/* 18.0 Mbit/s */
+	{ .bitrate = 240, .hw_value = 4 },	/* 24.0 Mbit/s */
+	{ .bitrate = 360, .hw_value = 5 },	/* 36.0 Mbit/s */
+	{ .bitrate = 480, .hw_value = 6 },	/* 48.0 Mbit/s */
+	{ .bitrate = 540, .hw_value = 7 },	/* 54.0 Mbit/s */
+};
+
+static struct ieee80211_supported_band e80211_band_2g = {
+	.band		= NL80211_BAND_2GHZ,
+	.channels	= e80211_chans_2g,
+	.n_channels	= E80211_N_CH_2G,
+	.bitrates	= e80211_rates_2g,
+	.n_bitrates	= ARRAY_SIZE(e80211_rates_2g),
+};
+
+static struct ieee80211_supported_band e80211_band_5g = {
+	.band		= NL80211_BAND_5GHZ,
+	.channels	= e80211_chans_5g,
+	.n_channels	= E80211_N_CH_5G,
+	.bitrates	= e80211_rates_5g,
+	.n_bitrates	= ARRAY_SIZE(e80211_rates_5g),
+};
+
+/* netdev private area: the embedded wireless_dev (cfg80211 owns the rest). */
+struct e80211_vif {
+	struct wireless_dev	wdev;
+	struct e80211_cfg80211	*cfg;
+};
+
+/* wiphy private area: the driver context + scan state. */
+struct e80211_cfg80211 {
+	struct e80211_bus	*bus;
+	u32			peer_ifindex;
+	struct wiphy		*wiphy;
+	struct net_device	*ndev;
+	struct mutex		lock;
+	/* Scan state (guarded by lock). */
+	struct cfg80211_scan_request *scan_req;
+	bool			scan_pending;
+	bool			scan_done_called;
+	struct delayed_work	scan_timeout;
+};
+
+static void e80211_fill_channels(void)
+{
+	static bool done;
+	int i;
+
+	if (done)
+		return;
+	for (i = 0; i < E80211_N_CH_2G; i++) {
+		e80211_chans_2g[i].band = NL80211_BAND_2GHZ;
+		/* ch 1..13 = 2412 + 5*(n-1); ch 14 = 2484. */
+		e80211_chans_2g[i].center_freq =
+			(i == 13) ? 2484u : (2412u + 5u * i);
+		e80211_chans_2g[i].max_antenna_gain = 0;
+		e80211_chans_2g[i].max_power = 20;
+	}
+	for (i = 0; i < E80211_N_CH_5G; i++) {
+		e80211_chans_5g[i].band = NL80211_BAND_5GHZ;
+		e80211_chans_5g[i].center_freq =
+			5000u + 5u * e80211_ch5_nums[i];
+		e80211_chans_5g[i].max_antenna_gain = 0;
+		e80211_chans_5g[i].max_power = 20;
+	}
+	done = true;
+}
+
+/* WifiBand + channel number -> MHz. 0 if not resolvable. */
+static u32 e80211_scan_freq(u32 band, u32 channel)
+{
+	switch (band) {
+	case 1:				/* WIFI_BAND_2_4_GHZ */
+		if (channel >= 1 && channel <= 13)
+			return 2407u + 5u * channel;
+		if (channel == 14)
+			return 2484u;
+		return 0;
+	case 2:				/* WIFI_BAND_5_GHZ */
+		if (channel >= 7 && channel <= 200)
+			return 5000u + 5u * channel;
+		return 0;
+	default:
+		return 0;
+	}
+}
+
+/* ---- Scan completion (exactly-once) ---- */
+
+static void e80211_scan_complete(struct e80211_cfg80211 *cfg, bool aborted,
+				 const struct e80211_scan_done *sd)
+{
+	struct cfg80211_scan_info info = { .aborted = aborted };
+	struct cfg80211_scan_request *req;
+	int i;
+
+	mutex_lock(&cfg->lock);
+	if (cfg->scan_done_called) {
+		mutex_unlock(&cfg->lock);
+		return;
+	}
+	cfg->scan_done_called = true;
+	cfg->scan_pending = false;
+	req = cfg->scan_req;
+	cfg->scan_req = NULL;
+	mutex_unlock(&cfg->lock);
+
+	if (!req)
+		return;
+
+	if (!aborted && sd) {
+		for (i = 0; i < sd->n_results; i++) {
+			const struct e80211_scan_result *r = &sd->results[i];
+			u32 freq = e80211_scan_freq(r->band, r->channel);
+			struct ieee80211_channel *chan;
+			u8 ie[2 + E80211_SCAN_SSID_MAX];
+			size_t ielen = 0;
+
+			if (!freq || r->bssid_len != 6)
+				continue;
+			chan = ieee80211_get_channel(cfg->wiphy, freq);
+			if (!chan)
+				continue;	/* channel not in our tables */
+			/* Prefix a SSID element (tag 0) so the BSS entry is
+			 * identifiable; the firmware supplies the SSID. */
+			if (r->ssid_len <= E80211_SCAN_SSID_MAX) {
+				ie[0] = 0;	/* WLAN_EID_SSID */
+				ie[1] = r->ssid_len;
+				memcpy(&ie[2], r->ssid, r->ssid_len);
+				ielen = 2 + r->ssid_len;
+			}
+			if (IS_ERR(cfg80211_inform_bss(cfg->wiphy, chan,
+					CFG80211_BSS_FTYPE_UNKNOWN, r->bssid,
+					0, 0, 0, ie, ielen, r->rssi, GFP_KERNEL)))
+				pr_warn_ratelimited("e80211: inform_bss failed\n");
+		}
+	}
+	cfg80211_scan_done(req, &info);
+}
+
+static void e80211_scan_timeout_fn(struct work_struct *work)
+{
+	struct e80211_cfg80211 *cfg = container_of(work,
+				struct e80211_cfg80211, scan_timeout.work);
+
+	e80211_scan_complete(cfg, true, NULL);
+}
+
+/* WIFI_MGMT port handler: async WifiEvent notifications (scan_done). */
+static void e80211_mgmt_event(const u8 *payload, size_t len, void *user)
+{
+	struct e80211_cfg80211 *cfg = user;
+	struct e80211_scan_done *sd;
+
+	/* Heap-allocate: scan_done holds the result array (avoids a ~2 KiB
+	 * stack frame in the RX workqueue). */
+	sd = kzalloc(sizeof(*sd), GFP_KERNEL);
+	if (!sd)
+		return;
+	if (e80211_decode_scan_done(payload, len, sd) == 0 &&
+	    sd->status_present) {
+		cancel_delayed_work_sync(&cfg->scan_timeout);
+		e80211_scan_complete(cfg, false, sd);
+	}
+	kfree(sd);
+}
+
+/* ---- cfg80211 ops ---- */
+
+/* Only accept the WifiMgmtResponse that echoes request_id == SCAN; a
+ * WifiEvent notification (iface_index in field 1) is not the response and is
+ * dispatched to the port handler instead. */
+static int e80211_scan_response_filter(const u8 *payload, size_t len,
+				       void *user)
+{
+	struct pb_reader r;
+	u32 field, wire;
+	u64 vv;
+
+	(void)user;
+	pb_rinit(&r, payload, len);
+	if (pb_rtag(&r, &field, &wire))
+		return 0;
+	if (field != 1 || wire != 0 || pb_rvarint(&r, &vv))
+		return 0;
+	return vv == E80211_REQ_SCAN;
+}
+
+static int e80211_cfg80211_scan(struct wiphy *wiphy,
+				struct cfg80211_scan_request *request)
+{
+	struct e80211_cfg80211 *cfg = wiphy_priv(wiphy);
+	u8 req[32], resp[64];
+	size_t req_len, resp_len;
+	int rc;
+
+	mutex_lock(&cfg->lock);
+	if (cfg->scan_pending) {
+		mutex_unlock(&cfg->lock);
+		return -EBUSY;
+	}
+	cfg->scan_req = request;
+	cfg->scan_pending = true;
+	cfg->scan_done_called = false;
+	mutex_unlock(&cfg->lock);
+
+	/* Wildcard: WifiScanRequest{iface_index}, params absent. */
+	if (e80211_req_scan(req, sizeof(req), &req_len, cfg->peer_ifindex) != 0) {
+		rc = -EIO;
+		goto err;
+	}
+
+	resp_len = sizeof(resp);
+	rc = e80211_bus_request(cfg->bus, E80211_WIFI_MGMT, req, req_len,
+				resp, &resp_len, 5000,
+				e80211_scan_response_filter, NULL);
+	if (rc != 0)
+		goto err;
+
+	/* Accepted: cfg80211 owns completion via the scan_done event or the
+	 * timeout. */
+	schedule_delayed_work(&cfg->scan_timeout,
+			      msecs_to_jiffies(E80211_SCAN_TIMEOUT_MS));
+	return 0;
+
+err:
+	/* On an error return cfg80211 keeps ownership of the request and
+	 * frees it, so we must NOT call cfg80211_scan_done here; just drop
+	 * our scan state. */
+	mutex_lock(&cfg->lock);
+	cfg->scan_pending = false;
+	cfg->scan_req = NULL;
+	mutex_unlock(&cfg->lock);
+	return rc;
+}
+
+static void e80211_cfg80211_abort_scan(struct wiphy *wiphy,
+				       struct wireless_dev *wdev)
+{
+	struct e80211_cfg80211 *cfg = wiphy_priv(wiphy);
+
+	(void)wdev;
+	cancel_delayed_work_sync(&cfg->scan_timeout);
+	e80211_scan_complete(cfg, true, NULL);
+}
+
+static const struct cfg80211_ops e80211_cfg80211_ops = {
+	.scan		= e80211_cfg80211_scan,
+	.abort_scan	= e80211_cfg80211_abort_scan,
+};
+
+/* ---- netdev ops (data path is M4; stubs keep the netdev sane) ---- */
+
+static netdev_tx_t e80211_xmit_stub(struct sk_buff *skb,
+				    struct net_device *dev)
+{
+	kfree_skb(skb);
+	return NETDEV_TX_OK;
+}
+
+static int e80211_ndo_open(struct net_device *dev)
+{
+	return 0;
+}
+
+static int e80211_ndo_stop(struct net_device *dev)
+{
+	return 0;
+}
+
+static const struct net_device_ops e80211_netdev_ops = {
+	.ndo_open		= e80211_ndo_open,
+	.ndo_stop		= e80211_ndo_stop,
+	.ndo_start_xmit		= e80211_xmit_stub,
+};
+
+/* ---- register / unregister ---- */
+
+struct e80211_cfg80211 *e80211_cfg80211_register(struct e80211_bus *bus,
+						 const u8 *mac,
+						 u32 peer_ifindex)
+{
+	struct e80211_cfg80211 *cfg;
+	struct e80211_vif *vif;
+	struct wiphy *wiphy;
+	struct net_device *ndev;
+	int rc;
+
+	if (!bus || !mac)
+		return ERR_PTR(-EINVAL);
+
+	e80211_fill_channels();
+
+	wiphy = wiphy_new_nm(&e80211_cfg80211_ops, sizeof(*cfg), "wlanx");
+	if (!wiphy)
+		return ERR_PTR(-ENOMEM);
+
+	cfg = wiphy_priv(wiphy);
+	cfg->bus = bus;
+	cfg->peer_ifindex = peer_ifindex;
+	cfg->wiphy = wiphy;
+	mutex_init(&cfg->lock);
+	INIT_DELAYED_WORK(&cfg->scan_timeout, e80211_scan_timeout_fn);
+
+	wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION);
+	wiphy->bands[NL80211_BAND_2GHZ] = &e80211_band_2g;
+	wiphy->bands[NL80211_BAND_5GHZ] = &e80211_band_5g;
+	wiphy->max_scan_ssids = 1;
+
+	rc = wiphy_register(wiphy);
+	if (rc < 0) {
+		wiphy_free(wiphy);
+		return ERR_PTR(rc);
+	}
+
+	ndev = alloc_netdev(sizeof(*vif), "wlan%d", NET_NAME_UNKNOWN,
+			    ether_setup);
+	if (!ndev) {
+		wiphy_unregister(wiphy);
+		wiphy_free(wiphy);
+		return ERR_PTR(-ENOMEM);
+	}
+
+	vif = netdev_priv(ndev);
+	vif->cfg = cfg;
+	vif->wdev.wiphy = wiphy;
+	vif->wdev.iftype = NL80211_IFTYPE_STATION;
+	ndev->ieee80211_ptr = &vif->wdev;
+	ndev->netdev_ops = &e80211_netdev_ops;
+	ndev->mtu = 1500;
+	eth_hw_addr_set(ndev, mac);
+	/* Claim WIFI_MGMT for notifications (scan_done, later connect/etc). */
+	rc = e80211_bus_register_handler(bus, E80211_WIFI_MGMT,
+					 e80211_mgmt_event, cfg);
+	if (rc) {
+		free_netdev(ndev);
+		wiphy_unregister(wiphy);
+		wiphy_free(wiphy);
+		return ERR_PTR(rc);
+	}
+
+	rc = register_netdev(ndev);
+	if (rc) {
+		e80211_bus_release_handler(bus, E80211_WIFI_MGMT);
+		free_netdev(ndev);
+		wiphy_unregister(wiphy);
+		wiphy_free(wiphy);
+		return ERR_PTR(rc);
+	}
+
+	cfg->ndev = ndev;
+	pr_info("e80211: cfg80211 station registered (wiphy %s, %s, peer idx %u)\n",
+		wiphy_name(wiphy), ndev->name, peer_ifindex);
+	return cfg;
+}
+
+void e80211_cfg80211_unregister(struct e80211_cfg80211 *cfg)
+{
+	struct wiphy *wiphy;
+	struct net_device *ndev;
+
+	if (!cfg)
+		return;
+	wiphy = cfg->wiphy;
+	ndev = cfg->ndev;
+
+	cancel_delayed_work_sync(&cfg->scan_timeout);
+	e80211_scan_complete(cfg, true, NULL);
+
+	if (ndev) {
+		e80211_bus_release_handler(cfg->bus, E80211_WIFI_MGMT);
+		unregister_netdev(ndev);
+		free_netdev(ndev);
+	}
+	if (wiphy) {
+		wiphy_unregister(wiphy);
+		wiphy_free(wiphy);
+	}
+	mutex_destroy(&cfg->lock);
+	pr_info("e80211: cfg80211 station unregistered\n");
+}

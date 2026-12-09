@@ -237,8 +237,8 @@ static void test_req_scan(void)
 
 static void test_roundtrip_scan_done(void)
 {
-	u8 res[64], done[128], ev[256];
-	struct pb_writer rw, dw, ew;
+	u8 res[64], done[128], done_ns[128], ev[256], ev_ns[256], notif[320];
+	struct pb_writer rw, dw, dwns, ew, ewns, nw;
 	struct e80211_scan_done sd;
 	static const u8 bssid[6] = { 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 };
 
@@ -252,17 +252,29 @@ static void test_roundtrip_scan_done(void)
 	pb_wfield_u32(&rw, 5, 3);			/* security PSK */
 	pb_wfield_u32(&rw, 8, 1);			/* band 2.4G */
 
-	/* ScanDoneEvent{status=1:0, all_results=2}. */
+	/* ScanDoneEvent{status=1:0, all_results=2} (status explicit). */
 	pb_winit(&dw, done, sizeof(done));
 	pb_wfield_varint(&dw, 1, 0);
 	pb_wfield_len(&dw, 2, res, rw.len);
+
+	/* ScanDoneEvent{all_results=2} — status=0 omitted (proto3 default
+	 * elision), exactly as the firmware sends a successful scan. */
+	pb_winit(&dwns, done_ns, sizeof(done_ns));
+	pb_wfield_len(&dwns, 2, res, rw.len);
 
 	/* WifiEvent{iface_index=1, scan_done_event=2}. */
 	pb_winit(&ew, ev, sizeof(ev));
 	pb_wfield_u32(&ew, 1, 1);
 	pb_wfield_len(&ew, 2, done, dw.len);
 
-	CHECK_EQ(e80211_decode_scan_done(ev, ew.len, &sd), 0, "decode");
+	pb_winit(&ewns, ev_ns, sizeof(ev_ns));
+	pb_wfield_u32(&ewns, 1, 1);
+	pb_wfield_len(&ewns, 2, done_ns, dwns.len);
+
+	/* WifiMgmtNotification{event=1: WifiEvent} — the real wire payload. */
+	pb_winit(&nw, notif, sizeof(notif));
+	pb_wfield_len(&nw, 1, ev, ew.len);
+	CHECK_EQ(e80211_decode_scan_done(notif, nw.len, &sd), 0, "decode");
 	CHECK(sd.status_present, "status present");
 	CHECK_EQ(sd.status, 0, "status 0");
 	CHECK_EQ(sd.n_results, 1, "1 result");
@@ -274,6 +286,14 @@ static void test_roundtrip_scan_done(void)
 	CHECK_EQ(sd.results[0].rssi, -50, "rssi -50");
 	CHECK_EQ(sd.results[0].security, 3, "security PSK");
 	CHECK_EQ(sd.results[0].band, 1, "band 2.4G");
+
+	/* status omitted (firmware success path): still a scan_done event. */
+	pb_winit(&nw, notif, sizeof(notif));
+	pb_wfield_len(&nw, 1, ev_ns, ewns.len);
+	CHECK_EQ(e80211_decode_scan_done(notif, nw.len, &sd), 0, "decode omit");
+	CHECK(sd.status_present, "status present when omitted");
+	CHECK_EQ(sd.status, 0, "status 0 when omitted");
+	CHECK_EQ(sd.n_results, 1, "1 result when omitted");
 }
 
 int main(void)
