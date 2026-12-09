@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0
+# embedded80211 Linux host — external kernel module build.
+#
+# Build (on the Pi, from the repo root):
+#   make -C /lib/modules/$(uname -r)/build M=$PWD/linux W=1 modules
+#
+# The protobuf schemas (protos/*.proto, *.options) are tracked as inputs; the
+# handwritten kernel-native codec (e80211_pb*) replaces nanopb codegen because
+# the build target cannot run the nanopb generator (see linux/STATUS.md / ADR).
+
+obj-m += e80211.o
+
+e80211-y += core.o
+e80211-y += e80211_crc.o
+e80211-y += e80211_bus.o
+e80211-y += e80211_mock.o
+
+ccflags-y := -Wall -I$(src)
