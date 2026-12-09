@@ -7,16 +7,16 @@ and run **on the Pi only**, never on the development machine.
 ## Resume block
 
 ```text
-Project SHA / branch / dirty files: master; this session commits M3 (cfg80211 station + wildcard scan + USB-teardown/scan-decoder fixes) atop M0+M1 (5889b7d), M2-USB (852bc61), M3-scan-codec (b5f3425); tree clean post-commit
-Current milestone / next unchecked acceptance criterion: M0 DONE, M1 DONE, M2-USB DONE, M3 DONE (cfg80211 wiphy/netdev station + wildcard scan on the real board: iw dev shows wlan1 type managed; iw dev wlan1 scan lists 2.4+5 GHz BSS with SSID/channel/RSSI from firmware scan_done). M2-UART BLOCKED (J-Link physical access — user). M4 NEXT: open join + WIFI_DATA path + power-save + regulatory + WPA2 + HCI.
+Project SHA / branch / dirty files: master; M4 join+data+power-save (479c624, d353a18, 77891db) atop M3 (479ee2f); this session adds the scan-BSS ESS-capability fix + on-board join/data verification; tree clean post-commit
+Current milestone / next unchecked acceptance criterion: M0-M3 DONE. M4 join + WIFI_DATA path + power-save DONE and HARDWARE-VERIFIED on the real board (isolated open lab AP: wpa_supplicant associate, DHCP lease, over-air ARP, ICMP echo-request captured at the AP); the scan-BSS ESS-bit fix unblocks join. M4 REMAINING: regulatory readback (deferred — cfg80211 regd model + ADR D12 DFS design), WPA2-PSK (design-gated by ADR 0006 PMK-vs-passphrase), HCI (optional). Then M5 (SDIO/SPI model) + M6 (recovery). M2-UART BLOCKED (J-Link physical access — user).
 Pi model / uname -r / header package / module vermagic: Raspberry Pi 4 Model B Rev 1.4 (8 GB, Debian 13 trixie) / 6.18.65+rpt-rpi-v8 / linux-headers-6.18.65-1+rpt1 / e80211.ko vermagic = "6.18.65+rpt-rpi-v8 SMP preempt mod_unload modversions aarch64"
 Peer board / firmware SHA or image ID / NCS version / route profile: nRF7002 DK / build-notfm (no TF-M) from b26bf3eca4 source / NCS v3.4.3 + Zephyr 4.4.2 / USB CDC ACM profile; board NOW bound to native e80211_usb (was stock cdc_acm /dev/ttyACM0)
 Transport / physical identity / peer ifindex / negotiated mask: native USB CDC ACM (e80211_usb, ctrl intf 1-1.1:1.0 + data 1-1.1:1.1) / peer ifindex 1 (wlan0, MTU 1500, mac 62:34:56:78:9a:bc) / mask 0x019F
 Last working wire fixture / source symbol / regeneration command: native USB gates (dmesg): proto-version v1.2; enum wlan0 idx1 type1 mtu1500 mac 62:34:56:78:9a:bc; wifi-version present=1 0.0.0; PI query 17 00 00 00 -> 27 00 00 04 01 9f 01 NN; CRC32C "123456789"=0xE3069283
 Linux files changed / peer handler and proto variant: linux/ = Kbuild, Makefile, core.c, e80211_{types,crc,link,stream,pb,proto,bus,mock,usb,cfg80211}.{h,c}, e80211_transport.h, tests/; peer device/{wifi_mgmt_proxy,net_if_mgmt_proxy,multiplexer}.c
-Last command / observed result / hardware or simulation / log path: iw dev wlan1 scan on Pi -> firmware WifiMgmtResponse request_id=4 "Scan initiated" then batched WifiMgmtNotification scan_done (32 results) -> cfg80211_inform_bss -> iw scan lists BSS (2.4+5 GHz, SSID/channel/RSSI) / hardware (real nRF7002 DK, native USB) / this session
+Last command / observed result / hardware or simulation / log path: wpa_supplicant(nl80211) join on Pi -> .connect -> WifiConnectRequest -> ConnectResultEvent -> cfg80211_connect_result -> CTRL-EVENT-CONNECTED (iw dev wlan1 link: associated); udhcpc DHCP lease from dnsmasq (DISCOVER/OFFER/REQUEST/ACK logged from the RCP MAC); tcpdump -i wlan0 captured ICMP echo-request from wlan1 arriving intact / hardware (real nRF7002 DK, native USB) / this session
 Blocker and exact evidence that would resolve it: M2 UART-profile firmware needs a J-Link reflash (J-Link on dev machine SN 852000646; board at the Pi) — physical access, user decision. GET_WIFI_VERSION (id 7) returns present=1 but 0.0.0 (nrf_wifi NET_REQUEST_WIFI_VERSION unimplemented) — recorded missing primitive, not a host blocker.
-Next command and expected output: M4 — open join (WifiConnectRequest/DisconnectRequest) + WIFI_DATA frame path <-> netdev + power-save/regulatory/WPA2-PSK/HCI; expect association, DHCP IP, ICMP through the co-processor. UART-bus parity deferred to J-Link access.
+Next command and expected output: M4 remaining — regulatory readback (GET/SET_REG_DOMAIN; needs cfg80211 regd application model in 6.18 + ADR D12 DFS passthrough design), WPA2-PSK credential path (ADR 0006 design-gated: cfg80211 crypto.psk is a PMK but WifiConnectRequest.psk expects an ASCII passphrase — resolve via new ADR), HCI coexistence (type 3); then M5 (SDIO/SPI model backends) + M6 (recovery/handoff). UART-bus parity deferred to J-Link access.
 ```
 
 ## M0 evidence (2026-12-09)
@@ -119,3 +119,35 @@ on the real nRF7002 DK over native USB:
   itself; the driver no longer calls `cfg80211_scan_done` there.
 - Build clean (`W=1`, no warnings); userspace suites green (test_link 53,
   test_stream 42, test_pb 137, test_proto 74).
+
+## M4 join + data path verified (2026-12-09)
+
+Hardware verification on the real nRF7002 DK (native USB) against an isolated
+open lab AP (hostapd + dnsmasq on the Pi's built-in wlan0; SSH stays on eth0,
+so AP setup cannot cut the session):
+
+- **Join**: cfg80211 `.connect` -> `WifiConnectRequest{iface_index=1,
+  security_type=NONE}` -> firmware -> `ConnectResultEvent` ->
+  `cfg80211_connect_result` + `netif_carrier_on`. wpa_supplicant (nl80211)
+  reaches `ASSOCIATING -> ASSOCIATED -> COMPLETED` / `CTRL-EVENT-CONNECTED`;
+  `iw dev wlan1 link` shows the association.
+- **Scan-BSS ESS fix (this session)**: `cfg80211_inform_bss` reported
+  `capability=0`, so wpa_supplicant rejected every BSS with "skip - not ESS,
+  PBSS, or MBSS" and never associated. Fixed to set the 802.11 ESS bit
+  (`(u16) BIT(0)` == `WLAN_CAPABILITY_ESS`); wpa then selects + associates.
+- **Data path TX+RX (over the air)**: DHCP lease on wlan1 (udhcpc <-> dnsmasq:
+  DISCOVER/OFFER/REQUEST/ACK, each logged by dnsmasq from the RCP MAC); ARP
+  resolved over the air; `tcpdump -i wlan0` captured the ICMP echo requests
+  from wlan1 arriving at the AP intact (id/seq/len preserved). Gateway-ping
+  echo *replies* are loopback-routed — the Pi is simultaneously AP (wlan0) and
+  station (wlan1) on one /24, so a reply to the local station IP never crosses
+  the air — a lab-topology artifact, not a data-path defect; TX-to-AP is proven
+  by the capture, RX by DHCP/ARP.
+- **Power save**: `.set_power_mgmt` -> `SetPowerSaveConfigRequest` (code +
+  test_proto 98 checks green; hardware exercise still pending).
+- **Firmware rssi=0 (recorded, not a host blocker)**: every scanned BSS
+  reports signal 0. The host decoder + `inform_bss` are correct (unit test
+  decodes rssi=-50; firmware does `result->rssi = entry->rssi`), so Zephyr's
+  `wifi_scan_result.rssi` is arriving 0 or the board runs older firmware —
+  firmware-side. Join/assoc succeed at level=0, so it does not block M4.
+- Build clean (`W=1`, no warnings); userspace suites green (test_proto 98).

@@ -199,9 +199,13 @@ static void e80211_scan_complete(struct e80211_cfg80211 *cfg, bool aborted,
 				memcpy(&ie[2], r->ssid, r->ssid_len);
 				ielen = 2 + r->ssid_len;
 			}
+			/* Capability bit 0 (ESS): userspace skips a scan BSS
+			 * without it ("not ESS"); report infrastructure.
+			 */
 			if (IS_ERR(cfg80211_inform_bss(cfg->wiphy, chan,
 					CFG80211_BSS_FTYPE_UNKNOWN, r->bssid,
-					0, 0, 0, ie, ielen, r->rssi, GFP_KERNEL)))
+					0, (u16) BIT(0), 0, ie, ielen, r->rssi,
+					GFP_KERNEL)))
 				pr_warn_ratelimited("e80211: inform_bss failed\n");
 		}
 	}
