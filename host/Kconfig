@@ -1,0 +1,76 @@
+source "Kconfig.zephyr"
+
+# Host application options.
+# The embedded80211 module Kconfig is sourced automatically when the module
+# is registered via ZEPHYR_EXTRA_MODULES (see CMakeLists.txt).
+
+# E2E test (disabled by default). When enabled, src/e2e_test.c is compiled in
+# and e2e_test_start() is called from main(); WiFi credentials come from
+# HOST_TEST_WIFI_SSID / HOST_TEST_WIFI_PSK (build-time, never committed).
+config HOST_TEST_ENABLED
+	bool "Enable end-to-end test"
+	default n
+	depends on EMBEDDED80211_HOST_WIFI
+	depends on EMBEDDED80211_HOST_BT
+config HOST_TEST_WIFI_SSID
+	string "E2E test SSID (empty = skip WiFi E2E)"
+	default ""
+
+config HOST_TEST_WIFI_PSK
+	string "E2E test PSK"
+	default ""
+
+config HOST_TEST_GATEWAY_PINGS
+	int "Gateway ping count"
+	default 4
+
+# Wi-Fi performance (zperf) test (disabled by default). When enabled,
+# src/perf_test.c is compiled in and perf_test_start() is called from main().
+# It brings up Wi-Fi itself (SSID/PSK from HOST_TEST_WIFI_SSID / _PSK) and runs
+# zperf (iperf2-compatible) TX/RX throughput sessions against a host iperf
+# server. It is deliberately independent of HOST_TEST_ENABLED so a perf run has
+# no Bluetooth activity to disturb radio coexistence during measurement. The
+# server IP / ports / duration / protocol are build-time (HOST_TEST_PERF_*),
+# set by host/tests/run_e2e_wifi_perf.sh.
+config HOST_TEST_PERF_ENABLED
+	bool "Enable Wi-Fi performance (zperf) test"
+	default n
+	depends on EMBEDDED80211_HOST_WIFI
+	select NET_ZPERF
+	select NET_ZPERF_SERVER
+	# zperf gates its TCP uploader/receiver sources on CONFIG_NET_TCP; the
+	# host app only enables NET_UDP by default.
+	select NET_TCP
+
+config HOST_TEST_PERF_SERVER_IP
+	string "iperf server IP for the TX upload test (empty = skip TX)"
+	default ""
+	depends on HOST_TEST_PERF_ENABLED
+
+config HOST_TEST_PERF_PORT
+	int "TX upload destination port"
+	default 5001
+	depends on HOST_TEST_PERF_ENABLED
+
+config HOST_TEST_PERF_RX_PORT
+	int "RX download listen port"
+	default 5002
+	depends on HOST_TEST_PERF_ENABLED
+
+config HOST_TEST_PERF_DURATION_S
+	int "Throughput test duration per protocol (seconds)"
+	default 10
+	depends on HOST_TEST_PERF_ENABLED
+
+config HOST_TEST_PERF_PROTO
+	string "Transport protocol: tcp, udp, or both"
+	default "tcp"
+	depends on HOST_TEST_PERF_ENABLED
+
+# Cap on the TX send rate (kbps). 0 = unlimited. Unlimited-rate flooding can
+# outrun the guest->radio path and destabilize the net stack instead of
+# dropping, so a cap helps measure within a sustainable budget.
+config HOST_TEST_PERF_RATE_KBPS
+	int "TX send-rate cap in kbps (0 = unlimited)"
+	default 0
+	depends on HOST_TEST_PERF_ENABLED

@@ -1,0 +1,11 @@
+#
+# Sysbuild configuration for the embedded80211_serial application on the
+# nRF54LM20 DK + nRF7002 EB II.
+#
+# Unlike the nRF5340-based nrf7002dk, the nRF54LM20 has no dedicated network
+# core: the application core (Cortex-M33) owns the Wi-Fi radio (nRF7002 over
+# SPI) and, if enabled, the Bluetooth controller. There is therefore no
+# separate netcore (ipc_radio) image to build — only the main app image and
+# the nRF7002 RPU firmware (see sysbuild.conf).
+
+source "share/sysbuild/Kconfig"

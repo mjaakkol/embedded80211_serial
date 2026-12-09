@@ -1,0 +1,20 @@
+/ {
+	chosen {
+		zephyr,bt-hci = &bt_hci_virt;
+		embedded80211,bus = &uart1;
+	};
+
+	virt_wifi: virt-wifi {
+		compatible = "embedded80211,virt-wifi";
+	};
+
+	bt_hci_virt: bt-hci-virtual {
+		compatible = "embedded80211,bt-hci-virtual";
+	};
+};
+
+&uart1 {
+	status = "okay";
+	current-speed = <115200>;
+};
+

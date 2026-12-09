@@ -1,0 +1,19 @@
+/*
+ * USB ACM echo test app devicetree overlay.
+ *
+ * Adds a single CDC-ACM UART instance (cdc_serial_uart) under the USBD node.
+ * The TX/RX FIFOs are sized to 4096 bytes so the max 2048-byte test payload
+ * (plus the 4-byte length header) fits without USB backpressure on RX or
+ * byte discarding on TX (no flow control is used).
+ *
+ * The console is SEGGER RTT (see prj.conf), NOT the CDC-ACM port, so log
+ * output does not corrupt the echo data channel.
+ */
+&zephyr_udc0 {
+    cdc_serial_uart: cdc_acm_uart1 {
+        compatible = "zephyr,cdc-acm-uart";
+        label = "CDC_ACM_0";
+        tx-fifo-size = <4096>;
+        rx-fifo-size = <4096>;
+    };
+};

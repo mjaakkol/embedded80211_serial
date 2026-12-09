@@ -1,0 +1,30 @@
+/*
+ * Serial transport: the nRF54LM20 DK USB (usbhs controller, dwc2 UDC) exposes
+ * the common link protocol bus as a single USB CDC-ACM port (VID 0x2FE3):
+ *
+ *   CDC_ACM_0 (cdc_serial_uart):  common link protocol bus — the
+ *                                 multiplexer's USB backend (serial_usb.c)
+ *
+ * The console is the app-core UART30 (VCOM0). The nRF7002 EB II shield
+ * (nrf54lm20.overlay) moves the console from UART20 to UART30 because the
+ * UART20 pins conflict with the shield, and disables UART20. No overlay change
+ * is needed here for the console.
+ *
+ * The nRF54LM20 has no network core, so there is no gpio_fwd coexistence
+ * forwarding to a netcore image (unlike the nrf7002dk). The nRF7002 EB II
+ * coexistence pins are handled on the app core if SR coexistence is enabled.
+ */
+&zephyr_udc0 {
+    cdc_serial_uart: cdc_acm_uart1 {
+        compatible = "zephyr,cdc-acm-uart";
+        label = "CDC_ACM_0";
+        tx-fifo-size = <4096>;
+        rx-fifo-size = <4096>;
+    };
+};
+
+/* Enable the app-core hardware watchdog (disabled by default on nRF54LM20).
+ * main.c installs a WDT client to service it. */
+&wdt31 {
+    status = "okay";
+};

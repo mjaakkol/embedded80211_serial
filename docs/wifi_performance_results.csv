@@ -1,0 +1,2 @@
+timestamp,board,protocol,tx_kbps,rx_kbps,status
+2026-12-08 15:30:00 PST,nrf7002dk,TCP,54,395,PASS

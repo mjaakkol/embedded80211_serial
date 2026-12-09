@@ -1,0 +1,11 @@
+.DS_Store
+.vscode/
+__pycache__/
+
+# Zephyr build outputs
+build/
+tests-build/
+build_nrf54/
+
+# Primacy data
+secrets/
