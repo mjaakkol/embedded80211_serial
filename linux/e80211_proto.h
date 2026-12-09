@@ -143,4 +143,31 @@ int e80211_decode_wifi_response(const u8 *data, size_t len,
 int e80211_decode_netif_response(const u8 *data, size_t len,
 				 struct e80211_netif_response *out);
 
+/* ---- Scan (M3) ------------------------------------------------------
+ * wifi.proto WifiScanResult / ScanDoneEvent + the wildcard SCAN request. */
+#define E80211_SCAN_SSID_MAX	32u	/* .options ssid max_count */
+#define E80211_SCAN_MAX		32	/* .options scan results max_count */
+
+struct e80211_scan_result {
+	u8	ssid[E80211_SCAN_SSID_MAX];
+	size_t	ssid_len;
+	u8	bssid[6];
+	int	bssid_len;
+	u32	channel;
+	s32	rssi;			/* dBm */
+	u32	security;		/* WifiSecurityType */
+	u32	band;			/* WifiBand */
+};
+
+/* Decoded ScanDoneEvent (WifiEvent.scan_done_event = field 2). */
+struct e80211_scan_done {
+	int	status_present;
+	s32	status;			/* 0 = success, <0 Zephyr errno */
+	int	n_results;
+	struct e80211_scan_result results[E80211_SCAN_MAX];
+};
+
+int e80211_req_scan(u8 *buf, size_t cap, size_t *out_len, u32 iface_index);
+int e80211_decode_scan_done(const u8 *data, size_t len,
+			    struct e80211_scan_done *out);
 #endif /* E80211_PROTO_H */

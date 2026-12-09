@@ -374,3 +374,142 @@ int e80211_decode_netif_response(const u8 *data, size_t len,
 	}
 	return 0;
 }
+
+/* ------------------------------------------------------------------ */
+/* Scan (M3): wildcard SCAN request + ScanDoneEvent decode             */
+/* ------------------------------------------------------------------ */
+
+int e80211_req_scan(u8 *buf, size_t cap, size_t *out_len, u32 iface_index)
+{
+	u8 subbuf[8];
+	struct pb_writer sub, w;
+	int rc;
+
+	/* WifiScanRequest{ iface_index=1 }; params (2) absent => wildcard. */
+	pb_winit(&sub, subbuf, sizeof(subbuf));
+	rc = pb_wfield_u32(&sub, 1, iface_index);
+	if (rc)
+		return rc;
+
+	pb_winit(&w, buf, cap);
+	rc = pb_wfield_varint(&w, 1, E80211_REQ_SCAN);	/* request_id */
+	if (rc)
+		return rc;
+	rc = pb_wfield_len(&w, E80211_WREQ_SCAN, subbuf, sub.len);
+	if (rc)
+		return rc;
+	*out_len = w.len;
+	return w.overflow ? -1 : 0;
+}
+
+static int decode_scan_result(const u8 *d, size_t n,
+			      struct e80211_scan_result *r)
+{
+	struct pb_reader rd;
+	u32 field, wire;
+	u64 vv;
+	const u8 *bd;
+	size_t bn;
+
+	memset(r, 0, sizeof(*r));
+	pb_rinit(&rd, d, n);
+	while (!pb_reof(&rd)) {
+		if (pb_rtag(&rd, &field, &wire))
+			return -1;
+		switch (field) {
+		case 1:				/* ssid */
+			if (pb_rbytes(&rd, &bd, &bn))
+				return -1;
+			if (bn > sizeof(r->ssid))
+				bn = sizeof(r->ssid);
+			memcpy(r->ssid, bd, bn);
+			r->ssid_len = bn;
+			break;
+		case 2:				/* bssid */
+			if (pb_rbytes(&rd, &bd, &bn))
+				return -1;
+			if (bn > sizeof(r->bssid))
+				bn = sizeof(r->bssid);
+			memcpy(r->bssid, bd, bn);
+			r->bssid_len = (int)bn;
+			break;
+		case 3:				/* channel */
+			if (pb_rvarint(&rd, &vv))
+				return -1;
+			r->channel = (u32)vv;
+			break;
+		case 4:				/* rssi (int32) */
+			if (pb_rvarint(&rd, &vv))
+				return -1;
+			r->rssi = (s32)vv;
+			break;
+		case 5:				/* security */
+			if (pb_rvarint(&rd, &vv))
+				return -1;
+			r->security = (u32)vv;
+			break;
+		case 8:				/* band */
+			if (pb_rvarint(&rd, &vv))
+				return -1;
+			r->band = (u32)vv;
+			break;
+		default:
+			if (pb_rskip(&rd, wire))
+				return -1;
+			break;
+		}
+	}
+	return 0;
+}
+
+int e80211_decode_scan_done(const u8 *data, size_t len,
+			    struct e80211_scan_done *out)
+{
+	struct pb_reader r, s;
+	u32 field, wire;
+	u64 vv;
+	const u8 *d;
+	size_t n;
+
+	memset(out, 0, sizeof(*out));
+	pb_rinit(&r, data, len);
+	while (!pb_reof(&r)) {
+		if (pb_rtag(&r, &field, &wire))
+			return -1;
+		if (field != 2) {		/* only scan_done_event matters */
+			if (pb_rskip(&r, wire))
+				return -1;
+			continue;
+		}
+		if (pb_rbytes(&r, &d, &n))
+			return -1;
+		pb_rinit(&s, d, n);
+		while (!pb_reof(&s)) {
+			u32 sf, sw;
+
+			if (pb_rtag(&s, &sf, &sw))
+				return -1;
+			if (sf == 1) {		/* status */
+				if (pb_rvarint(&s, &vv))
+					return -1;
+				out->status = (s32)vv;
+				out->status_present = 1;
+			} else if (sf == 2) {	/* all_results (repeated) */
+				const u8 *nd;
+				size_t nn;
+
+				if (pb_rbytes(&s, &nd, &nn))
+					return -1;
+				if (out->n_results < E80211_SCAN_MAX) {
+					if (decode_scan_result(nd, nn,
+					&out->results[out->n_results]))
+						return -1;
+					out->n_results++;
+				}
+			} else if (pb_rskip(&s, sw)) {
+				return -1;
+			}
+		}
+	}
+	return 0;
+}
