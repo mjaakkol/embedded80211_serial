@@ -295,6 +295,76 @@ static void test_sdio_block_boundary(void)
 	e80211_sdio_model_destroy(m);
 }
 
+/* WIFI_DATA payload round-trip: the "data" leg of the identical suite over
+ * every backend — an unsolicited data frame must arrive byte-exact with no
+ * application TX pending. */
+static void test_data(const struct e80211_model_backend *be)
+{
+	void *model;
+	struct e80211_bus *bus;
+	struct e80211_simdev *dev;
+	struct bb_ctx ctx = { 0 };
+	u8 payload[48];
+	int i;
+
+	model = model_open(be, &bus, &dev);
+	if (!model)
+		return;
+	for (i = 0; i < (int)sizeof(payload); i++)
+		payload[i] = (u8)(0x30 + i);
+	MODEL_EXPECT(e80211_bus_register_handler(bus, E80211_WIFI_DATA,
+						 bb_cb, &ctx) == 0,
+		    "%s data register", be->name);
+	e80211_simdev_inject_unsolicited(dev, E80211_WIFI_DATA, 1, payload,
+					 sizeof(payload));
+	for (i = 0; i < 300 && !ctx.notified; i++)
+		msleep(1);
+	MODEL_EXPECT(ctx.notified == 1, "%s data not delivered (%u)",
+		    be->name, ctx.notified);
+	MODEL_EXPECT(ctx.got_len == sizeof(payload) &&
+		     memcmp(ctx.got, payload, sizeof(payload)) == 0,
+		    "%s data payload mismatch", be->name);
+	e80211_bus_destroy(bus);
+	be->destroy(model);
+}
+
+/* Re-run the M3/M4 wire fixtures (wildcard SCAN and SET_PS_CONFIG — no
+ * SSID/PSK material) over every backend: the link engine must frame and
+ * carry them identically on any transport. */
+static void test_m34_fixtures(const struct e80211_model_backend *be)
+{
+	void *model;
+	struct e80211_bus *bus;
+	struct e80211_simdev *dev;
+	static const u8 scan_req[] = { 0x08, 0x04, 0x22, 0x02, 0x08, 0x01 };
+	static const u8 ps_req[] = { 0x08, 0x08, 0x42, 0x0D, 0x08, 0x01,
+				     0x12, 0x09, 0x0A, 0x05, 0x08, 0x01,
+				     0x20, 0xF4, 0x03, 0x10, 0x01 };
+	static const u8 canned[2] = { 0x08, 0x01 };
+	static const struct { const u8 *req; size_t len; } fx[] = {
+		{ scan_req, sizeof(scan_req) },
+		{ ps_req, sizeof(ps_req) },
+	};
+	u8 resp[64];
+	size_t resp_len;
+	int i, rc;
+
+	model = model_open(be, &bus, &dev);
+	if (!model)
+		return;
+	e80211_simdev_set_response(dev, canned, sizeof(canned));
+	for (i = 0; i < 2; i++) {
+		resp_len = sizeof(resp);
+		rc = e80211_bus_request(bus, E80211_WIFI_MGMT, fx[i].req,
+					fx[i].len, resp, &resp_len, 1000,
+					NULL, NULL);
+		MODEL_EXPECT(rc == 0, "%s M3/M4 fixture %d rc=%d", be->name,
+			    i, rc);
+	}
+	e80211_bus_destroy(bus);
+	be->destroy(model);
+}
+
 int e80211_model_selftest(void)
 {
 	model_fails = 0;
@@ -303,11 +373,15 @@ int e80211_model_selftest(void)
 	test_handshake(&sdio_backend);
 	test_request_response(&sdio_backend);
 	test_unsolicited_no_tx(&sdio_backend);
+	test_data(&sdio_backend);
+	test_m34_fixtures(&sdio_backend);
 	test_removal(&sdio_backend);
 	/* The identical suite over the SPI backend. */
 	test_handshake(&spi_backend);
 	test_request_response(&spi_backend);
 	test_unsolicited_no_tx(&spi_backend);
+	test_data(&spi_backend);
+	test_m34_fixtures(&spi_backend);
 	test_removal(&spi_backend);
 	/* SDIO-specific geometry test. */
 	test_sdio_block_boundary();
