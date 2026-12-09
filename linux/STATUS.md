@@ -7,8 +7,8 @@ and run **on the Pi only**, never on the development machine.
 ## Resume block
 
 ```text
-Project SHA / branch / dirty files: master; M4 join+data+power-save (479c624, d353a18, 77891db) atop M3 (479ee2f); this session adds the scan-BSS ESS-capability fix + on-board join/data verification; tree clean post-commit
-Current milestone / next unchecked acceptance criterion: M0-M3 DONE. M4 join + WIFI_DATA path + power-save DONE and HARDWARE-VERIFIED on the real board (isolated open lab AP: wpa_supplicant associate, DHCP lease, over-air ARP, ICMP echo-request captured at the AP); the scan-BSS ESS-bit fix unblocks join. M4 REMAINING: regulatory readback (deferred — cfg80211 regd model + ADR D12 DFS design), WPA2-PSK (design-gated by ADR 0006 PMK-vs-passphrase), HCI (optional). Then M5 (SDIO/SPI model) + M6 (recovery). M2-UART BLOCKED (J-Link physical access — user).
+Project SHA / branch / dirty files: master; M5 transport portability (46ed529 simdev, 3c3092c SDIO model + selftest, 7f44edd SPI model, 045b307 suite extension) atop M4 (de97a0e ESS fix, 479c624 join, d353a18 data, 77891db power-save) atop M3 (479ee2f); tree clean post-commit (.scratch session handoff untracked)
+Current milestone / next unchecked acceptance criterion: M0-M5 DONE. M4 join + WIFI_DATA + power-save HARDWARE-VERIFIED on the real board (isolated open lab AP); M5 transport portability DONE — SDIO + SPI host-transaction model backends wrapping a shared simdev peer, one identical link-engine suite (handshake/version/enum/event/data/removal + M3/M4 fixtures) passing over both, no transport branching in core/proto/wireless (insmod selftest=1: all PASS). M4 REMAINING (design-gated): regulatory readback (cfg80211 regd model + ADR D12 DFS design), WPA2-PSK (ADR 0006 PMK-vs-passphrase — needs new ADR or human decision), HCI (optional). Then M6 (recovery). M2-UART BLOCKED (J-Link physical access — user).
 Pi model / uname -r / header package / module vermagic: Raspberry Pi 4 Model B Rev 1.4 (8 GB, Debian 13 trixie) / 6.18.65+rpt-rpi-v8 / linux-headers-6.18.65-1+rpt1 / e80211.ko vermagic = "6.18.65+rpt-rpi-v8 SMP preempt mod_unload modversions aarch64"
 Peer board / firmware SHA or image ID / NCS version / route profile: nRF7002 DK / build-notfm (no TF-M) from b26bf3eca4 source / NCS v3.4.3 + Zephyr 4.4.2 / USB CDC ACM profile; board NOW bound to native e80211_usb (was stock cdc_acm /dev/ttyACM0)
 Transport / physical identity / peer ifindex / negotiated mask: native USB CDC ACM (e80211_usb, ctrl intf 1-1.1:1.0 + data 1-1.1:1.1) / peer ifindex 1 (wlan0, MTU 1500, mac 62:34:56:78:9a:bc) / mask 0x019F
@@ -16,7 +16,7 @@ Last working wire fixture / source symbol / regeneration command: native USB gat
 Linux files changed / peer handler and proto variant: linux/ = Kbuild, Makefile, core.c, e80211_{types,crc,link,stream,pb,proto,bus,mock,usb,cfg80211}.{h,c}, e80211_transport.h, tests/; peer device/{wifi_mgmt_proxy,net_if_mgmt_proxy,multiplexer}.c
 Last command / observed result / hardware or simulation / log path: wpa_supplicant(nl80211) join on Pi -> .connect -> WifiConnectRequest -> ConnectResultEvent -> cfg80211_connect_result -> CTRL-EVENT-CONNECTED (iw dev wlan1 link: associated); udhcpc DHCP lease from dnsmasq (DISCOVER/OFFER/REQUEST/ACK logged from the RCP MAC); tcpdump -i wlan0 captured ICMP echo-request from wlan1 arriving intact / hardware (real nRF7002 DK, native USB) / this session
 Blocker and exact evidence that would resolve it: M2 UART-profile firmware needs a J-Link reflash (J-Link on dev machine SN 852000646; board at the Pi) — physical access, user decision. GET_WIFI_VERSION (id 7) returns present=1 but 0.0.0 (nrf_wifi NET_REQUEST_WIFI_VERSION unimplemented) — recorded missing primitive, not a host blocker.
-Next command and expected output: M4 remaining — regulatory readback (GET/SET_REG_DOMAIN; needs cfg80211 regd application model in 6.18 + ADR D12 DFS passthrough design), WPA2-PSK credential path (ADR 0006 design-gated: cfg80211 crypto.psk is a PMK but WifiConnectRequest.psk expects an ASCII passphrase — resolve via new ADR), HCI coexistence (type 3); then M5 (SDIO/SPI model backends) + M6 (recovery/handoff). UART-bus parity deferred to J-Link access.
+Next command and expected output: M5 COMPLETE (SDIO/SPI model backends + identical suite, hardware-verified on the Pi). Remaining: M4 tail — regulatory readback (GET/SET_REG_DOMAIN; needs cfg80211 regd application model in 6.18 + ADR D12 DFS passthrough design), WPA2-PSK credential path (ADR 0006 design-gated: cfg80211 crypto.psk is a PMK but WifiConnectRequest.psk expects an ASCII passphrase — resolve via new ADR or human decision), HCI coexistence (type 3, optional); then M6 (recovery/handoff). UART-bus parity deferred to J-Link access.
 ```
 
 ## M0 evidence (2026-12-09)
@@ -151,3 +151,38 @@ so AP setup cannot cut the session):
   `wifi_scan_result.rssi` is arriving 0 or the board runs older firmware —
   firmware-side. Join/assoc succeed at level=0, so it does not block M4.
 - Build clean (`W=1`, no warnings); userspace suites green (test_proto 98).
+
+## M5 complete — transport portability (2026-12-09)
+
+SDIO + SPI host-transaction model backends and one identical link-engine test
+suite, proving the link core is transport-agnostic (framing, sequencing, ACK,
+request/response and events behave the same over every transport):
+
+- **`e80211_simdev.{h,c}`** — bus-agnostic device peer (M5 foundation).
+  Consumes complete host frames and produces device frames (PROTOCOL_INFO
+  handshake answer, canned response, injected OUT_OF_BUFFERS /
+  INCORRECT_SEQUENCE error ACKs, unsolicited notifications) into a bounded
+  output FIFO; `data_ready` is the model's data-ready / IRQ source. Mirrors
+  the M1 mock semantics.
+- **`e80211_sdio_model.{h,c}`** — SDIO backend. Device frames stage in a byte
+  FIFO; a host-read workqueue polls the data-ready line, pulls block windows
+  (FIXED / INCREMENTING) and feeds the incremental assembler, so a frame
+  spanning several block reads reassembles byte-exact. RX is a host-driven
+  pull — delivered only when the host reads.
+- **`e80211_spi_model.{h,c}`** — SPI backend. Length-prefixed device FIFO; the
+  host-read work item runs one SPI read transaction per frame — length
+  discovery, then a clocked data read with CS across both phases — and an
+  incomplete frame stalls until the next bounded poll.
+- **`e80211_model_test.{h,c}`** — one scenario suite over a backend
+  abstraction: handshake/version/enum, request/response, unsolicited RX with
+  no application TX pending, WIFI_DATA payload round-trip, M3/M4 wire fixtures
+  (wildcard SCAN + SET_PS_CONFIG — no SSID/PSK material), and removal; plus an
+  SDIO block-boundary geometry test. The identical suite runs unchanged over
+  both backends.
+- **No transport branching** — `e80211_bus.c`, `e80211_proto.c` and
+  `e80211_cfg80211.c` carry no transport-type checks; the transport is fully
+  abstracted behind `struct e80211_transport` ops.
+- **Verification (Pi, RPi4 8 GB, `6.18.65+rpt-rpi-v8`)**: `insmod e80211.ko
+  selftest=1` -> `INSMOD_RC=0`, "e80211 model selftest: all PASS" — the M1
+  mock suite (6/6) and the model suite (SDIO + SPI) are green; `W=1` build
+  clean.
