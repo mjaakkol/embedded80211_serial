@@ -37,6 +37,12 @@ peer mask carries type 3 (0x019f).
   `tty_port_link_device`d before `tty_register_driver`.
 - No custom `.install` op: the core's `tty_standard_install` must run
   (a no-op override leaves the tty half-initialised and open fails).
+- The tty core also documents `.write_room` as **required when `.write`
+  is provided**, and 6.18 logs `missing write_room method` on every
+  write otherwise (seen during the hciattach runs). The port reports a
+  fixed room: `.write` is synchronous and queue-less (complete packets
+  go straight to the link layer; the assembler holds at most one partial
+  packet).
 
 **ACL traffic is deliberately not claimed.** Source inspection shows the
 firmware validates host ACL frames as `len == 6 + payload_len` (comment:
@@ -64,6 +70,9 @@ the ldisc number as a pointer argument), close the holder, then unload.
   rejected locally (EMSGSIZE); loaded-teardown refusal and post-detach
   clean rmmod/reload; zero kernel oopses/WARNs. Wi-Fi open join regression
   unaffected (COMPLETED + DHCP).
+- Follow-up (2026-12-10): added the required `.write_room` op after the
+  6.18 tty core's `missing write_room method` warning surfaced during
+  hciattach testing; write path re-verified warning-free on hardware.
 - Option B (in-kernel `hci_dev` registration) remains the upstream target;
   the port/transport abstraction makes A → B a swap, not a rewrite
   (ADR 0005).

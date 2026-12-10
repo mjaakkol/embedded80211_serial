@@ -128,10 +128,23 @@ static void e80211_h4_tty_close(struct tty_struct *tty, struct file *filp)
 	mutex_unlock(&h4->lock);
 }
 
+/* The tty core documents write_room as required when write is provided
+ * and 6.18 logs "missing write_room method" on every write otherwise.
+ * .write is synchronous and queue-less: complete H4 packets are handed
+ * to the link layer immediately and the assembler holds at most one
+ * partial packet (E80211_H4_MAX_PKT), so always report room. 2048
+ * matches the tty core's default for drivers without the method. */
+static unsigned int e80211_h4_tty_write_room(struct tty_struct *tty)
+{
+	(void)tty;
+	return 2048;
+}
+
 static const struct tty_operations e80211_h4_tty_ops = {
 	.open		= e80211_h4_tty_open,
 	.close		= e80211_h4_tty_close,
 	.write		= e80211_h4_tty_write,
+	.write_room	= e80211_h4_tty_write_room,
 };
 
 struct e80211_h4 *e80211_h4_register(struct e80211_bus *bus,

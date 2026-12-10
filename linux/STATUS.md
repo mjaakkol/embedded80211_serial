@@ -7,14 +7,14 @@ and run **on the Pi only**, never on the development machine.
 ## Resume block
 
 ```text
-Project SHA / branch / dirty files: master; HCI coexistence virtual H4 tty (b0ad18d) atop WPA2-PSK PMK offload (ca44423 host path + NCS supp_api PSK patch) atop M6 recovery + diagnostics (704b7f4 scenarios/counters/fixes, 5f71018 teardown disconnect) atop M4 tail regulatory + join-path fix (0e87aa7) atop M5 (46ed529 simdev, 3c3092c SDIO model + selftest, 7f44edd SPI model, 045b307 suite extension) atop M4 (de97a0e ESS fix, 479c624 join, d353a18 data, 77891db power-save) atop M3 (479ee2f); tree clean post-commit (.scratch session handoff untracked)
+Project SHA / branch / dirty files: master; H4 tty write_room fix (this commit) atop HCI coexistence virtual H4 tty (b0ad18d) atop WPA2-PSK PMK offload (ca44423 host path + NCS supp_api PSK patch) atop M6 recovery + diagnostics (704b7f4 scenarios/counters/fixes, 5f71018 teardown disconnect) atop M4 tail regulatory + join-path fix (0e87aa7) atop M5 (46ed529 simdev, 3c3092c SDIO model + selftest, 7f44edd SPI model, 045b307 suite extension) atop M4 (de97a0e ESS fix, 479c624 join, d353a18 data, 77891db power-save) atop M3 (479ee2f); tree clean post-commit (.scratch session handoff untracked)
 Current milestone / next unchecked acceptance criterion: M0-M6 DONE + WPA2-PSK DONE (ADR 0014) + HCI coexistence DONE (ADR 0016) — goal §4 credential + aux-port scope complete; no open acceptance criteria. Deferred by user: system suspend/resume (go-ahead); M2-UART parity (unblocked — J-Link flash path proven; needs UART-profile firmware build + reflash when prioritized).
 Pi model / uname -r / header package / module vermagic: Raspberry Pi 4 Model B Rev 1.4 (8 GB, Debian 13 trixie) / 6.18.65+rpt-rpi-v8 / linux-headers-6.18.65-1+rpt1 / e80211.ko vermagic = "6.18.65+rpt-rpi-v8 SMP preempt mod_unload modversions aarch64"
 Peer board / firmware SHA or image ID / NCS version / route profile: nRF7002 DK / build-notfm (no TF-M) + NCS supp_api PSK patch (nrf7002dk/patches/supp_api-psk-pmk.patch), reflashed 2026-12-09 via JLinkExe (standalone J-Link SN 000852000646; app-core image only, net-core ipc_radio unchanged) / NCS v3.4.3 + Zephyr 4.4.2 / USB CDC ACM profile; board bound to native e80211_usb
 Transport / physical identity / peer ifindex / negotiated mask: native USB CDC ACM (e80211_usb, ctrl intf 1-1.1:1.0 + data 1-1.1:1.1) / peer ifindex 1 (wlan0, MTU 1500, mac 62:34:56:78:9a:bc) / mask 0x019F
 Last working wire fixture / source symbol / regeneration command: native USB gates (dmesg): proto-version v1.2; enum wlan0 idx1 type1 mtu1500 mac 62:34:56:78:9a:bc; wifi-version present=1 0.0.0; PI query 17 00 00 00 -> 27 00 00 04 01 9f 01 NN; CRC32C "123456789"=0xE3069283
 Linux files changed / peer handler and proto variant: linux/ = Kbuild, Makefile, core.c, e80211_{types,crc,link,stream,pb,proto,bus,mock,usb,cfg80211,h4,h4_asm}.{h,c}, e80211_transport.h, tests/; peer device/{wifi_mgmt_proxy,net_if_mgmt_proxy,multiplexer,bt_proxy}.c
-Last command / observed result / hardware or simulation / log path: HCI coexistence battery — raw H4 Reset+Read Local Version round trip (status 0); Read Local Version during an active Wi-Fi scan (32 BSS, HCI unaffected); hciattach → hci1 UP RUNNING (45 cmd/45 events); oversize ACL rejected locally (EMSGSIZE); loaded-teardown refusal + clean rmmod/reload after TIOCSETD detach; 0 oopses; Wi-Fi open-join regression COMPLETED+DHCP / hardware (real nRF7002 DK, native USB) + Pi / this session
+Last command / observed result / hardware or simulation / log path: H4 tty write_room fix — pre-fix module reproduced `missing write_room method` on tty write; post-fix: H4 Reset + Read Local Version round trip status=0 with 0 new warnings; Wi-Fi open-join regression COMPLETED + DHCP 10.0.0.198; 0 oopses / hardware (real nRF7002 DK, native USB) + Pi / this session
 Blocker and exact evidence that would resolve it: none open — WPA2 hardware-verified (M4-tail WPA2 section), HCI hardware-verified (M4-tail HCI section, ADR 0016). ACL data traffic deliberately not claimed: firmware validates host ACL as 6+payload_len vs standard H4 5+dlen (suspected bt_proxy off-by-one); resolving needs a BT peer + RTT logs for the interop test goal §4 requires. GET_WIFI_VERSION (id 7) returns present=1 but 0.0.0 — recorded missing primitive, not a host blocker.
 Next command and expected output: none — goal scope complete (M0-M6 + WPA2-PSK + HCI). Remaining deferred items await user go-ahead: suspend/resume on the live Pi; M2-UART-profile firmware build+flash (J-Link path proven).
 ```
@@ -364,3 +364,20 @@ binaries, all PASS).
   (page-cache loss on the resulting reboot) — clean rebuild required.
   Never sudo-build inside the rsync tree (root-owned artifacts block
   mikko builds).
+
+## M4 tail: H4 tty write_room fix (2026-12-10)
+
+The 6.18 tty core logs `e80211h4 e80211h40: missing write_room method`
+on every `write()` to the virtual H4 tty (`file_tty_write()` debug
+check; `tty_driver.h` documents `.write_room` as **required when
+`.write` is provided**). The 8 warnings seen during the hciattach
+session had this source. Added `.write_room` to `e80211_h4_tty_ops` —
+fixed room (2048, the tty core's default for drivers without the
+method): `.write` is synchronous and queue-less, so there is no honest
+queue-depth figure. Recorded in ADR 0016.
+
+| Test (nRF7002 DK + Pi, 6.18.65+rpt-rpi-v8) | Result |
+|---|---|
+| Repro (pre-fix module) | tty write → `missing write_room method` in dmesg |
+| Post-fix module | H4 Reset + Read Local Version round trip status=0; **0 new warnings** |
+| Wi-Fi open-join regression | COMPLETED + DHCP 10.0.0.198; 0 oopses |
