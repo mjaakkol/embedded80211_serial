@@ -993,6 +993,26 @@ void e80211_cfg80211_unregister(struct e80211_cfg80211 *cfg)
 	cancel_work_sync(&cfg->connect_worker);
 	skb_queue_purge(&cfg->tx_queue);
 
+	/* The transport is going away: the firmware can no longer deliver a
+	 * disconnect event, so synthesize one while the netdev is still
+	 * registered. Otherwise the station wdev still holds current_bss at
+	 * unregister, _cfg80211_unregister_wdev WARNs (core.c:1426), and
+	 * supplicants never learn the link died. */
+	if (ndev) {
+		bool was_connected;
+
+		mutex_lock(&cfg->lock);
+		was_connected = cfg->link_connected;
+		cfg->link_connected = false;
+		mutex_unlock(&cfg->lock);
+		if (was_connected) {
+			netif_carrier_off(ndev);
+			/* 3 = WLAN_REASON_DEAUTH_LEAVING (local teardown). */
+			cfg80211_disconnected(ndev, 3, NULL, 0, false,
+					      GFP_KERNEL);
+		}
+	}
+
 	if (ndev) {
 		e80211_bus_release_handler(cfg->bus, E80211_WIFI_MGMT);
 		e80211_bus_release_handler(cfg->bus, E80211_WIFI_DATA);
