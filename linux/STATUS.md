@@ -7,16 +7,16 @@ and run **on the Pi only**, never on the development machine.
 ## Resume block
 
 ```text
-Project SHA / branch / dirty files: master; WPA2-PSK PMK offload (ca44423 host path + NCS supp_api PSK patch) atop M6 recovery + diagnostics (704b7f4 scenarios/counters/fixes, 5f71018 teardown disconnect) atop M4 tail regulatory + join-path fix (0e87aa7) atop M5 (46ed529 simdev, 3c3092c SDIO model + selftest, 7f44edd SPI model, 045b307 suite extension) atop M4 (de97a0e ESS fix, 479c624 join, d353a18 data, 77891db power-save) atop M3 (479ee2f); tree clean post-commit (.scratch session handoff untracked)
-Current milestone / next unchecked acceptance criterion: M0-M6 DONE. M4 REMAINING: HCI coexistence (in scope per goal §4; type-3 H4). WPA2-PSK DONE (ADR 0014 accepted — PMK 4-way offload hardware-verified 2026-12-09; requires NCS supp_api patch nrf7002dk/patches/supp_api-psk-pmk.patch, re-apply after west update). M2-UART: J-Link flash path proven (dev-machine JLinkExe SN 000852000646 → board) — deferred milestone, unblocked. Suspend/resume deferred (user go-ahead).
+Project SHA / branch / dirty files: master; HCI coexistence virtual H4 tty (b0ad18d) atop WPA2-PSK PMK offload (ca44423 host path + NCS supp_api PSK patch) atop M6 recovery + diagnostics (704b7f4 scenarios/counters/fixes, 5f71018 teardown disconnect) atop M4 tail regulatory + join-path fix (0e87aa7) atop M5 (46ed529 simdev, 3c3092c SDIO model + selftest, 7f44edd SPI model, 045b307 suite extension) atop M4 (de97a0e ESS fix, 479c624 join, d353a18 data, 77891db power-save) atop M3 (479ee2f); tree clean post-commit (.scratch session handoff untracked)
+Current milestone / next unchecked acceptance criterion: M0-M6 DONE + WPA2-PSK DONE (ADR 0014) + HCI coexistence DONE (ADR 0016) — goal §4 credential + aux-port scope complete; no open acceptance criteria. Deferred by user: system suspend/resume (go-ahead); M2-UART parity (unblocked — J-Link flash path proven; needs UART-profile firmware build + reflash when prioritized).
 Pi model / uname -r / header package / module vermagic: Raspberry Pi 4 Model B Rev 1.4 (8 GB, Debian 13 trixie) / 6.18.65+rpt-rpi-v8 / linux-headers-6.18.65-1+rpt1 / e80211.ko vermagic = "6.18.65+rpt-rpi-v8 SMP preempt mod_unload modversions aarch64"
 Peer board / firmware SHA or image ID / NCS version / route profile: nRF7002 DK / build-notfm (no TF-M) + NCS supp_api PSK patch (nrf7002dk/patches/supp_api-psk-pmk.patch), reflashed 2026-12-09 via JLinkExe (standalone J-Link SN 000852000646; app-core image only, net-core ipc_radio unchanged) / NCS v3.4.3 + Zephyr 4.4.2 / USB CDC ACM profile; board bound to native e80211_usb
 Transport / physical identity / peer ifindex / negotiated mask: native USB CDC ACM (e80211_usb, ctrl intf 1-1.1:1.0 + data 1-1.1:1.1) / peer ifindex 1 (wlan0, MTU 1500, mac 62:34:56:78:9a:bc) / mask 0x019F
 Last working wire fixture / source symbol / regeneration command: native USB gates (dmesg): proto-version v1.2; enum wlan0 idx1 type1 mtu1500 mac 62:34:56:78:9a:bc; wifi-version present=1 0.0.0; PI query 17 00 00 00 -> 27 00 00 04 01 9f 01 NN; CRC32C "123456789"=0xE3069283
-Linux files changed / peer handler and proto variant: linux/ = Kbuild, Makefile, core.c, e80211_{types,crc,link,stream,pb,proto,bus,mock,usb,cfg80211}.{h,c}, e80211_transport.h, tests/; peer device/{wifi_mgmt_proxy,net_if_mgmt_proxy,multiplexer}.c
-Last command / observed result / hardware or simulation / log path: M6 hardware recovery — authorized-toggle unplug during TX and during an active scan: clean detach, reclaim from cdc_acm (unbind + bind e80211_usb), rejoin COMPLETED, fresh scan 35 BSS, zero new kernel WARNs; model selftest all PASS (11 scenarios x 2 backends); /sys/kernel/debug/e80211_stats counters track live traffic / hardware (real nRF7002 DK, native USB) + Pi / this session
-Blocker and exact evidence that would resolve it: none open for WPA2 — hardware-verified (see M4-tail WPA2 section). M2-UART-profile reflash now possible (dev-machine JLinkExe → board, SN 000852000646; proven 2026-12-09 with the WPA2 patch flash). System suspend/resume on the live Pi deferred (remote-access risk — user go-ahead). GET_WIFI_VERSION (id 7) returns present=1 but 0.0.0 — recorded missing primitive, not a host blocker.
-Next command and expected output: HCI coexistence per goal §4 (type-3 H4; test Read Local Version during a Wi-Fi scan; firmware ACL length check needs its own interop test before claiming ACL traffic). Then closeout: final verification battery + resume sync.
+Linux files changed / peer handler and proto variant: linux/ = Kbuild, Makefile, core.c, e80211_{types,crc,link,stream,pb,proto,bus,mock,usb,cfg80211,h4,h4_asm}.{h,c}, e80211_transport.h, tests/; peer device/{wifi_mgmt_proxy,net_if_mgmt_proxy,multiplexer,bt_proxy}.c
+Last command / observed result / hardware or simulation / log path: HCI coexistence battery — raw H4 Reset+Read Local Version round trip (status 0); Read Local Version during an active Wi-Fi scan (32 BSS, HCI unaffected); hciattach → hci1 UP RUNNING (45 cmd/45 events); oversize ACL rejected locally (EMSGSIZE); loaded-teardown refusal + clean rmmod/reload after TIOCSETD detach; 0 oopses; Wi-Fi open-join regression COMPLETED+DHCP / hardware (real nRF7002 DK, native USB) + Pi / this session
+Blocker and exact evidence that would resolve it: none open — WPA2 hardware-verified (M4-tail WPA2 section), HCI hardware-verified (M4-tail HCI section, ADR 0016). ACL data traffic deliberately not claimed: firmware validates host ACL as 6+payload_len vs standard H4 5+dlen (suspected bt_proxy off-by-one); resolving needs a BT peer + RTT logs for the interop test goal §4 requires. GET_WIFI_VERSION (id 7) returns present=1 but 0.0.0 — recorded missing primitive, not a host blocker.
+Next command and expected output: none — goal scope complete (M0-M6 + WPA2-PSK + HCI). Remaining deferred items await user go-ahead: suspend/resume on the live Pi; M2-UART-profile firmware build+flash (J-Link path proven).
 ```
 
 ## M0 evidence (2026-12-09)
@@ -330,3 +330,37 @@ precomputed PMK and runs the 4-way. Commit ca44423.
 - Known firmware semantic: on wrong key a transient `status=0` fires at
   association (NCS iface-COMPLETED before the 4-way fails); self-corrects
   via the failure event.
+
+## M4 tail: HCI coexistence verified (2026-12-10)
+
+ADR 0016 **accepted** — ADR 0005 D5 option A: the type-3 (E80211_HCI) port
+is claimed at probe (mask-gated) and exposed as the virtual H4 tty
+`/dev/e80211h40`. Commit b0ad18d. Pure-logic H4 assembler
+(`e80211_h4_asm.c`) unit-tested by `tests/test_h4.c` (suite now 5
+binaries, all PASS).
+
+| Test (nRF7002 DK + Pi) | Result |
+|---|---|
+| Virtual tty lifecycle | registered, persists, 3x load/unload cycles, 0 oopses/WARNs |
+| Raw H4 round trip | Reset + Read Local Version → Command Complete status=0 |
+| **Read Local Version during Wi-Fi scan** (goal §4) | both paths fine; scan returned 32 BSS |
+| BlueZ `hciattach ... any 115200 noflow` | hci1 UP RUNNING; 45 commands / 45 events exchanged |
+| Oversize ACL (dlen 600) | rejected locally EMSGSIZE before the link |
+| Valid small ACL | accepted + sent; controller drops (no peer) — **ACL not claimed** |
+| Loaded teardown | rmmod refuses while hciattach holds tty (correct pinning); after `TIOCSETD`→N_TTY detach + holder close: clean rmmod/reload |
+| Wi-Fi open-join regression | COMPLETED + DHCP (H4 port inert for Wi-Fi) |
+
+- **6.18 tty-core requirement**: driver-managed `tty_port` +
+  `tty_port_link_device` before `tty_register_driver`; open without it →
+  WARN + EINVAL. No custom `.install` op (the core's
+  `tty_standard_install` must run).
+- **ACL caveat (ADR 0016)**: firmware validates host ACL frames as
+  `len == 6 + payload_len`; standard H4 (kernel `hci_uart`) is `5 + dlen` —
+  suspected off-by-one; the interop test goal §4 requires needs a BT peer +
+  RTT logs. Not claimed; firmware unmodified.
+- Operational lessons from a mid-session Pi oops (rmmod path hit a
+  dangling tty driver after a half-initialized tty): fixed by the
+  port/install corrections; the oops also truncated the Pi-side .ko
+  (page-cache loss on the resulting reboot) — clean rebuild required.
+  Never sudo-build inside the rsync tree (root-owned artifacts block
+  mikko builds).
