@@ -17,7 +17,7 @@ Implementation summary (evidence in STATUS.md):
   timeouts, per-type port dispatch. Transport-agnostic: USB CDC-ACM (M2) +
   SDIO/SPI models (M5).
 - **cfg80211 station** (`e80211_cfg80211.c`): wiphy + Ethernet netdev,
-  wildcard scan, open-network join (WPA2-PSK pending the ADR 0014 decision),
+  wildcard scan, open-network + WPA2-PSK join (PMK 4-way offload, ADR 0014),
   data path, power save, regulatory readback/SET (ADR 0005 D12), join BSSID
   readback, synthesized disconnect on transport teardown.
 - **Diagnostics** (M6, ADR 0015): read-only counters at

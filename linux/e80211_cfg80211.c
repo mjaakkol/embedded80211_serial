@@ -194,8 +194,9 @@ static void e80211_scan_complete(struct e80211_cfg80211 *cfg, bool aborted,
 			const struct e80211_scan_result *r = &sd->results[i];
 			u32 freq = e80211_scan_freq(r->band, r->channel);
 			struct ieee80211_channel *chan;
-			u8 ie[2 + E80211_SCAN_SSID_MAX];
+			u8 ie[2 + E80211_SCAN_SSID_MAX + 22];
 			size_t ielen = 0;
+			u16 caps = (u16) BIT(0);	/* ESS */
 
 			if (!freq || r->bssid_len != 6)
 				continue;
@@ -210,12 +211,40 @@ static void e80211_scan_complete(struct e80211_cfg80211 *cfg, bool aborted,
 				memcpy(&ie[2], r->ssid, r->ssid_len);
 				ielen = 2 + r->ssid_len;
 			}
+			/* Fabricate a minimal RSN element from the firmware's
+			 * security summary: without it wpa_supplicant sees the
+			 * BSS as open and a WPA2-PSK network never matches
+			 * (join stalls in SCANNING). The scan results carry no
+			 * raw beacon IEs, so cipher detail is assumed
+			 * CCMP/PSK -- documented limitation (ADR 0014);
+			 * PSK-SHA256/SAE stay unmatched until beacon-IE
+			 * support exists. */
+			if (r->security == E80211_SEC_PSK) {
+				static const u8 rsn[] = {
+					48, 20,			/* WLAN_EID_RSN, len */
+					0x01, 0x00,			/* version 1 */
+					0x00, 0x0F, 0xAC, 0x04,	/* group: CCMP */
+					0x01, 0x00,			/* one pairwise */
+					0x00, 0x0F, 0xAC, 0x04,	/* pairwise: CCMP */
+					0x01, 0x00,			/* one AKM */
+					0x00, 0x0F, 0xAC, 0x02,	/* AKM: PSK */
+					0x00, 0x00,			/* MFP not capable */
+				};
+
+				memcpy(&ie[ielen], rsn, sizeof(rsn));
+				ielen += sizeof(rsn);
+				/* A hostapd-style secured BSS also sets the
+				 * privacy capability bit; wpa_supplicant's
+				 * selection skips a secured network on an
+				 * "open" BSS ("skip - privacy mismatch"). */
+				caps |= WLAN_CAPABILITY_PRIVACY;
+			}
 			/* Capability bit 0 (ESS): userspace skips a scan BSS
 			 * without it ("not ESS"); report infrastructure.
 			 */
 			if (IS_ERR(cfg80211_inform_bss(cfg->wiphy, chan,
 					CFG80211_BSS_FTYPE_UNKNOWN, r->bssid,
-					0, (u16) BIT(0), 0, ie, ielen, r->rssi,
+					0, caps, 0, ie, ielen, r->rssi,
 					GFP_KERNEL)))
 				pr_warn_ratelimited("e80211: inform_bss failed\n");
 		}
@@ -290,6 +319,7 @@ static void e80211_connect_worker(struct work_struct *work)
 		cfg->link_connected = true;
 		mutex_unlock(&cfg->lock);
 	}
+	pr_info("e80211: connect result: wstatus=%u\n", wstatus);
 	cfg80211_connect_result(cfg->ndev, bssid, NULL, 0, NULL, 0, wstatus,
 				GFP_KERNEL);
 	if (wstatus == 0)
@@ -309,6 +339,8 @@ static void e80211_mgmt_event(const u8 *payload, size_t len, void *user)
 	if (e80211_decode_connect_result(payload, len, &cr) == 0 &&
 	    cr.present) {
 		mutex_lock(&cfg->lock);
+		pr_info("e80211: ConnectResultEvent: status=%d pending=%d\n",
+			cr.status, cfg->connect_pending);
 		if (cfg->connect_pending)
 			cfg->connect_status = cr.status;
 		mutex_unlock(&cfg->lock);
@@ -350,6 +382,9 @@ static void e80211_mgmt_event(const u8 *payload, size_t len, void *user)
 	    sd->status_present) {
 		cancel_delayed_work_sync(&cfg->scan_timeout);
 		e80211_scan_complete(cfg, false, sd);
+	} else {
+		pr_info_ratelimited("e80211: mgmt event unhandled (len=%zu)\n",
+				    len);
 	}
 	kfree(sd);
 }
@@ -440,11 +475,29 @@ err:
 	return rc;
 }
 
+/* 32-byte PMK -> 64 lowercase hex chars, the precomputed-PMK convention the
+ * firmware-side wpa_supplicant recognizes. `out` is 65 bytes; the NUL is
+ * for local safety only -- the wire psk_len stays 64 (MAX_PSK_LEN_CB). */
+static void e80211_pmk_to_hex(const u8 *pmk, char *out)
+{
+	static const char digits[] = "0123456789abcdef";
+	int i;
+
+	for (i = 0; i < 32; i++) {
+		out[i * 2] = digits[pmk[i] >> 4];
+		out[i * 2 + 1] = digits[pmk[i] & 0xf];
+	}
+	out[64] = '\0';
+}
+
 /* cfg80211 .connect: send WifiConnectRequest (CONNECT). The status response
  * acks initiation; ConnectResultEvent (via the WIFI_MGMT handler) completes
- * the association. Open networks only for now — the WPA2/WPA3 credential
- * mapping (cfg80211 crypto.psk PMK <-> WifiConnectRequest.psk passphrase,
- * ADR 0006) is not wired; private networks return -EOPNOTSUPP. */
+ * the association. Open networks carry no credential; WPA2-PSK rides the
+ * 4-way-handshake offload (ADR 0014 option A): the host supplicant derives
+ * the PMK and hands it over in crypto.psk, which we hex-encode into
+ * WifiConnectRequest.psk -- the firmware-side wpa_supplicant consumes a
+ * 64-hex-char psk as a precomputed PMK and runs the handshake itself.
+ * SAE/EAP carry no PMK and stay -EOPNOTSUPP (ADR 0006). */
 static int e80211_cfg80211_connect(struct wiphy *wiphy,
 				   struct net_device *dev,
 				   struct cfg80211_connect_params *sme)
@@ -452,18 +505,35 @@ static int e80211_cfg80211_connect(struct wiphy *wiphy,
 	struct e80211_cfg80211 *cfg = wiphy_priv(wiphy);
 	struct e80211_connect_params p;
 	u8 req[96], resp[64];
+	char pmk_hex[65];
 	size_t req_len, resp_len;
 	int rc;
 
 	(void)dev;
-	if (sme->privacy)
-		return -EOPNOTSUPP;	/* WPA2/WPA3 credentials: ADR 0006 */
-
+	pr_info("e80211: .connect: privacy=%d pmk=%d mfp=%d wpa=0x%08x akms=%d\n",
+		(int)sme->privacy, sme->crypto.psk ? 32 : 0, (int)sme->mfp,
+		sme->crypto.wpa_versions, sme->crypto.n_akm_suites);
 	memset(&p, 0, sizeof(p));
 	p.iface_index = cfg->peer_ifindex;
 	p.ssid = sme->ssid;
 	p.ssid_len = sme->ssid_len;
-	p.security_type = E80211_SEC_NONE;
+	if (sme->privacy) {
+		/* WPA2-PSK via 4-way offload: crypto.psk is the 32-byte PMK
+		 * the host supplicant derived (the wiphy advertises
+		 * NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK). Never log
+		 * key material -- metadata only. */
+		if (!sme->crypto.psk)
+			return -EOPNOTSUPP;	/* SAE/EAP: no PMK path */
+		e80211_pmk_to_hex(sme->crypto.psk, pmk_hex);
+		p.security_type = E80211_SEC_PSK;
+		p.psk = (const u8 *)pmk_hex;
+		p.psk_len = 64;
+		pr_info("e80211: WPA2-PSK connect: mfp=%d wpa=0x%08x akms=%d, PMK offloaded\n",
+			(int)sme->mfp, sme->crypto.wpa_versions,
+			sme->crypto.n_akm_suites);
+	} else {
+		p.security_type = E80211_SEC_NONE;
+	}
 	if (sme->bssid) {
 		p.bssid = sme->bssid;
 		p.bssid_len = 6;
@@ -489,11 +559,39 @@ static int e80211_cfg80211_connect(struct wiphy *wiphy,
 	rc = e80211_bus_request(cfg->bus, E80211_WIFI_MGMT, req, req_len,
 				resp, &resp_len, 5000, e80211_req_id_filter,
 				(void *)(uintptr_t)E80211_REQ_CONNECT);
-	if (rc != 0)
+	/* Erase transient credential material (goal §4). */
+	memzero_explicit(req, sizeof(req));
+	memzero_explicit(pmk_hex, sizeof(pmk_hex));
+	if (rc != 0) {
+		pr_warn("e80211: connect request failed: %d\n", rc);
 		goto err;
+	}
+	/* The firmware replies with a WifiStatusResponse before the async
+	 * ConnectResultEvent; an explicit rejection must surface as an
+	 * error, never as a silent success. */
+	{
+		struct e80211_wifi_response wr;
+
+		if (e80211_decode_wifi_response(resp, resp_len, &wr) == 0 &&
+		    wr.status_present) {
+			pr_info("e80211: connect response: success=%d err=%d\n",
+				wr.status_success, wr.status_error_code);
+			if (!wr.status_success) {
+				rc = (wr.status_error_code < 0 &&
+				      wr.status_error_code > -4096) ?
+					(int)wr.status_error_code : -EIO;
+				goto err;
+			}
+		} else {
+			pr_warn("e80211: connect: no status response (len=%zu)\n",
+				resp_len);
+		}
+	}
 	return 0;	/* ConnectResultEvent completes the association */
 
 err:
+	memzero_explicit(req, sizeof(req));
+	memzero_explicit(pmk_hex, sizeof(pmk_hex));
 	mutex_lock(&cfg->lock);
 	cfg->connect_pending = false;
 	mutex_unlock(&cfg->lock);
@@ -907,9 +1005,34 @@ struct e80211_cfg80211 *e80211_cfg80211_register(struct e80211_bus *bus,
 	INIT_WORK(&cfg->connect_worker, e80211_connect_worker);
 
 	wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION);
+	/* 4-way handshake offload for WPA2-PSK (ADR 0014 option A): lets the
+	 * host supplicant hand its derived PMK over in CONNECT
+	 * (NL80211_ATTR_PMK) instead of running the handshake itself --
+	 * firmware filters EAPOL and the proto has no key surface, so a
+	 * host-side 4-way is impossible here; the firmware-side
+	 * wpa_supplicant owns it. */
+	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK);
 	wiphy->bands[NL80211_BAND_2GHZ] = &e80211_band_2g;
 	wiphy->bands[NL80211_BAND_5GHZ] = &e80211_band_5g;
 	wiphy->max_scan_ssids = 1;
+
+	/* Cipher/AKM advertisement: nl80211 rejects a WPA2 CONNECT whose
+	 * pairwise/group ciphers are absent from wiphy->cipher_suites
+	 * (cfg80211_supported_cipher_suite) and whose AKM count exceeds
+	 * max_num_akm_suites. The nRF7002 firmware does CCMP; PSK is the
+	 * only AKM the scan-summary fabrication can express (ADR 0014). */
+	{
+		static const u32 ciphers[] = { WLAN_CIPHER_SUITE_CCMP };
+		static const u32 akms[] = { WLAN_AKM_SUITE_PSK };
+
+		wiphy->cipher_suites = ciphers;
+		wiphy->n_cipher_suites = ARRAY_SIZE(ciphers);
+		wiphy->akm_suites = akms;
+		wiphy->n_akm_suites = ARRAY_SIZE(akms);
+		/* max_num_akm_suites stays 0: wiphy_register rejects any
+		 * non-zero value below NL80211_MAX_NR_AKM_SUITES; the
+		 * default already covers a single-AKM supplicant. */
+	}
 
 	/* Regulatory must be in place before registration: the custom
 	 * regdomain has to precede wiphy_register, and cfg80211 starts

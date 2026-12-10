@@ -178,7 +178,7 @@ message WifiConnectRequest {
   uint32 iface_index = 1;
   bytes ssid = 2;                     // SSID (max 32 bytes in Zephyr)
   WifiSecurityType security_type = 3;
-  bytes psk = 4;                      // Pre-shared key for WEP, WPA-PSK, WPA2-PSK. Max 64 hex chars for WEP, 8-63 ASCII for PSK.
+  bytes psk = 4;                      // Pre-shared key for WEP, WPA-PSK, WPA2-PSK. Max 64 hex chars for WEP; for PSK: 8-63 ASCII passphrase, or 64 hex chars = precomputed PMK for 4-way handshake offload (ADR 0014).
   // Field 5 was skipped in original, can be used or skipped.
   bytes sae_password = 6;             // Password for WPA3-SAE.
   // Field 7 was skipped

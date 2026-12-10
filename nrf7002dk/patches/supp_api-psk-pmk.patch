@@ -1,0 +1,28 @@
+diff --git a/modules/hostap/src/supp_api.c b/modules/hostap/src/supp_api.c
+index c082a5d6673..51eef25c00b 100644
+--- a/modules/hostap/src/supp_api.c
++++ b/modules/hostap/src/supp_api.c
+@@ -828,8 +828,21 @@ static int wpas_add_and_config_network(struct wpa_supplicant *wpa_s,
+ 			}
+ 		} else if (params->security == WIFI_SECURITY_TYPE_PSK ||
+ 			   params->security == WIFI_SECURITY_TYPE_WPA_PSK) {
+-			if (!wpa_cli_cmd_v("set_network %d psk \"%s\"",
+-					   resp.network_id, psk_null_terminated)) {
++			/* A 64-character PSK can only be a precomputed PMK
++			 * (the longest passphrase is 63 characters), and
++			 * wpa_config_parse_psk() takes the PMK path only for
++			 * UNQUOTED values -- a quoted value is parsed as a
++			 * passphrase and rejected at 64 characters. Send the
++			 * PMK unquoted so host-derived PMK offload works. */
++			if (params->psk_length == 64) {
++				if (!wpa_cli_cmd_v("set_network %d psk %s",
++						   resp.network_id,
++						   psk_null_terminated)) {
++					goto out;
++				}
++			} else if (!wpa_cli_cmd_v("set_network %d psk \"%s\"",
++						  resp.network_id,
++						  psk_null_terminated)) {
+ 				goto out;
+ 			}
+ 

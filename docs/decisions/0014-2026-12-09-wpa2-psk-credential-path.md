@@ -1,7 +1,7 @@
 # ADR 0014: WPA2-PSK credential path for the Linux full-MAC host
 
 - **Date**: 2026-12-09
-- **Status**: proposed
+- **Status**: accepted
 
 ## Context
 
@@ -99,3 +99,69 @@ The gate is therefore *partially* resolved: the mechanism exists in the
 stack; what remains is verification, not design. The A/B/C choice still
 awaits the user; under A the next step is the PoC, and field-mapping
 guessing stays prohibited until the PoC passes.
+
+## Resolution (2026-12-09): option A implemented and hardware-verified
+
+The user chose **A** (run the PoC, then build the full path). Outcome:
+
+**Host side (`linux/e80211_cfg80211.c`):**
+
+- `.connect` with `sme->privacy`: hex-encode the 32-byte `crypto.psk` (PMK)
+  into `WifiConnectRequest.psk` (64 chars, `E80211_SEC_PSK`); transient
+  buffers erased with `memzero_explicit`; key material never logged
+  (metadata only). Without a PMK (SAE/EAP): `-EOPNOTSUPP`.
+- Scan results fabricate a minimal RSN element (version 1, CCMP
+  group/pairwise, PSK AKM, MFP not capable) and set the privacy capability
+  bit for secured BSSes — without them host wpa_supplicant sees an open BSS
+  and never matches a WPA2 network (join stalled in SCANNING, then
+  "skip - privacy mismatch").
+- The wiphy advertises CCMP (`cipher_suites`) and PSK (`akm_suites`);
+  nl80211 rejects a WPA2 CONNECT with `-EINVAL` otherwise
+  (`cfg80211_supported_cipher_suite`, AKM count check in
+  `nl80211_crypto_settings`).
+- The wiphy advertises `NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK` so the
+  kernel accepts `NL80211_ATTR_PMK` in CONNECT. Debian's wpa_supplicant 2.10
+  carries the PSK offload sender and sends the derived PMK (verified:
+  `.connect privacy=1 pmk=32`).
+
+**Firmware side — the addendum's "likely no firmware change" was wrong:**
+
+The NCS supplicant glue (`supp_api.c`) issues `set_network ... psk
+"<value>"` — quoted. The Zephyr wpa_cli tokenizer does not strip quotes, and
+`wpa_config_parse_psk()` takes the PMK path only for unquoted values; a
+quoted 64-hex-char value parses as a passphrase and is rejected (max 63).
+The glue then jumps to `out` with `ret == 0` — **silent success with no
+network configured** (no association, no `ConnectResultEvent`, host wpa
+retries forever). Fix: send the PSK unquoted when `psk_length == 64` (a
+64-char PSK can only be a PMK; longest passphrase is 63). Saved as
+`nrf7002dk/patches/supp_api-psk-pmk.patch`, documented in
+`nrf7002dk/README.md`, re-apply after `west update`. The
+silent-success-on-failed-command behavior is worth an upstream report.
+
+**Hardware verification** (nRF7002 DK + Pi; hostapd WPA2-PSK/CCMP lab AP;
+throwaway 48-hex-char passphrase generated on the Pi, never committed,
+shredded after):
+
+- Join: host PMK → `ATTR_PMK` → `.connect pmk=32` → firmware
+  `ConnectResultEvent status=0` → `wpa_state=COMPLETED` → DHCP lease;
+  join completes in ~1.3 s.
+- Wrong key: AP logs `AP-STA-POSSIBLE-PSK-MISMATCH`; firmware reports
+  `ConnectResultEvent status=1`; host wpa fails cleanly and rescans; zero
+  kernel WARNs; no split-brain. A transient `status=0` fires at association
+  (NCS emits iface-COMPLETED before the 4-way fails); self-corrects via the
+  failure event.
+- Good-key reconnect after a wrong-key cycle: COMPLETED + DHCP.
+- Open-network join regression: COMPLETED + DHCP.
+- First regulatory readback right after a reflash returns `-22` (firmware
+  regdomain not ready at cold boot); the documented fallback keeps the
+  default regdomain; warm reloads read back fine. Transient by design.
+
+**Documented limitations:**
+
+- Cipher detail is fabricated: scan results carry no beacon IEs, so a
+  secured BSS is presented as CCMP/PSK only. PSK-SHA256 (field 6) and SAE
+  (field 7) stay unmatched (no PMK path) until beacon-IE support exists.
+- The host wpa_supplicant must carry the 4-way PSK offload sender (Debian
+  2.10 does).
+- ADR 0006 holds: the host never sees the passphrase, the PMK is
+  per-session material, and no `set_key` surface exists.
