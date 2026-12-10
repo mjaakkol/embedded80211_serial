@@ -27,6 +27,7 @@
 #include "e80211_transport.h"
 #include "e80211_proto.h"
 #include "e80211_cfg80211.h"
+#include "e80211_h4.h"
 
 #define E80211_USB_VID		0x2fe3	/* NordicSemiconductor */
 #define E80211_USB_PID		0x0001	/* acm-nrf7002dk */
@@ -57,6 +58,7 @@ struct e80211_usb {
 	struct e80211_bus	*bus;
 	const struct e80211_sink *sink;
 	struct e80211_cfg80211	*cfg80211;	/* M3 cfg80211 station */
+	struct e80211_h4	*h4;		/* HCI port + virtual H4 tty (optional) */
 
 	struct e80211_stream	stream;	/* RX reassembly */
 	u8			*frame_buf;	/* E80211_MAX_FRAME */
@@ -455,6 +457,12 @@ static int e80211_usb_probe(struct usb_interface *intf,
 		e80211_bus_supported_types(usb->bus));
 
 	usb_run_gates(usb);
+
+	/* HCI port (type 3): optional auxiliary port. A failure here (mask
+	 * lacks HCI, tty registration) must not fail the Wi-Fi probe. */
+	usb->h4 = e80211_h4_register(usb->bus, &intf->dev);
+	if (IS_ERR(usb->h4))
+		usb->h4 = NULL;	/* register already logged */
 	return 0;
 
 err_destroy_bus:
@@ -488,6 +496,10 @@ static void e80211_usb_disconnect(struct usb_interface *intf)
 	/* Tear down the cfg80211 station before the bus: releases the
 	 * WIFI_MGMT handler and unregisters the netdev/wiphy. */
 	e80211_cfg80211_unregister(usb->cfg80211);
+
+	/* HCI port before the bus: releases the type-3 handler and the
+	 * virtual tty while the bus can still deliver. */
+	e80211_h4_unregister(usb->h4);
 	/* bus_destroy -> bus_close -> transport stop: kills URBs, cancels
 	 * the RX work, drains callbacks. */
 	e80211_bus_destroy(usb->bus);

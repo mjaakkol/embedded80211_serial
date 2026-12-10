@@ -7,7 +7,7 @@
 CC ?= gcc
 CFLAGS ?= -Wall -Wextra -O2 -g -std=gnu11 -I..
 
-TESTS := test_link test_stream test_pb test_proto
+TESTS := test_link test_stream test_pb test_proto test_h4
 
 all: $(TESTS)
 
@@ -22,6 +22,9 @@ test_pb: test_pb.c ../e80211_pb.c
 
 test_proto: test_proto.c ../e80211_proto.c ../e80211_pb.c
 	$(CC) $(CFLAGS) -o $@ test_proto.c ../e80211_proto.c ../e80211_pb.c
+
+test_h4: test_h4.c ../e80211_h4_asm.c
+	$(CC) $(CFLAGS) -o $@ test_h4.c ../e80211_h4_asm.c
 
 run: all
 	@rc=0; for t in $(TESTS); do echo "== $$t =="; ./$$t || rc=1; done; exit $$rc

@@ -24,5 +24,7 @@ e80211-y += e80211_stream.o
 e80211-y += e80211_proto.o
 e80211-y += e80211_pb.o
 e80211-y += e80211_cfg80211.o
+e80211-y += e80211_h4.o
+e80211-y += e80211_h4_asm.o
 
 ccflags-y := -Wall -I$(src)

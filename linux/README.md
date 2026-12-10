@@ -349,6 +349,26 @@ vserial bus → USB CDC-ACM → device multiplexer → bt_proxy → nRF70 (BLE)
   hop. The port abstraction makes A → B a transport-swap, not a rewrite.
 - Coexistence with Wi-Fi is managed on the device (shared nRF70 silicon);
   the Linux driver is unaware of it.
+- **Implementation status (2026-12-10, hardware-verified)**: option A is
+  implemented (`e80211_h4.c`) — the type-3 port is claimed at probe (gated
+  on the peer mask) and exposed as the virtual H4 tty `/dev/e80211h40`
+  (`e80211h4`; driver-managed `tty_port` — the 6.18 tty core refuses open
+  without one). Verified on the nRF7002 DK + Pi: raw H4 Reset + Read Local
+  Version round trip; Read Local Version **during an active Wi-Fi scan**
+  (both paths unaffected, scan returned 32 BSS); `hciattach
+  /dev/e80211h40 any 115200 noflow` brings the controller up (`hci1` UP
+  RUNNING, 45 commands / 45 events exchanged). Host→device carries CMD +
+  ACL only, one H4 packet per link frame, 512-byte cap (the firmware
+  `bt_proxy` buffer); over-long writes are rejected locally (EMSGSIZE)
+  before the link.
+- **Teardown**: an open tty pins the module — `rmmod` refuses cleanly
+  while `hciattach`/N_HCI holds it; after detaching the ldisc (`TIOCSETD`
+  → N_TTY) and closing the holder, unload/reload is clean (no oopses).
+- **ACL caveat (not claimed)**: the firmware validates host ACL frames as
+  `len == 6 + payload_len` (`bt_proxy.c`), while standard H4 ACL — what the
+  kernel `hci_uart` emits — is `5 + dlen`; a suspected off-by-one. Full
+  interop needs a BT peer + RTT logs, so ACL data traffic is deliberately
+  not claimed (goal §4); the CMD/event paths are verified.
 
 ### 3.6 VSERIAL / console (D6)
 
