@@ -287,10 +287,16 @@ behavior.
 
 ### 7.2 Linux host (cfg80211)
 
-Status: **planning**. Full-MAC cfg80211 driver (no mac80211), in-kernel
-per-traffic-type ports, firmware-side crypto. Requirements, mapping tables,
-capability matrix, risks, and the Phase 3–17 roadmap are in
-[../linux/README.md](../linux/README.md).
+Status: **implemented (M0–M6, hardware-verified on nRF7002 DK + Raspberry
+Pi 4)**. Full-MAC cfg80211 driver (no mac80211), in-kernel per-traffic-type
+ports, firmware-side crypto; transport-agnostic link engine (USB CDC-ACM +
+SDIO/SPI models). Requirements, mapping tables, capability matrix, risks,
+and the Phase 3–17 roadmap are in
+[../linux/README.md](../linux/README.md); live status and milestone evidence
+in [../linux/STATUS.md](../linux/STATUS.md). Recovery follows §5.5 (bounded
+retry/resync); the host exposes read-only link counters at
+`/sys/kernel/debug/e80211_stats` and synthesizes a disconnect to cfg80211
+when the transport dies while connected (ADR 0015).
 
 ### 7.3 Rust CLI harness
 

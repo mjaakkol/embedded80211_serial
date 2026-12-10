@@ -7,16 +7,16 @@ and run **on the Pi only**, never on the development machine.
 ## Resume block
 
 ```text
-Project SHA / branch / dirty files: master; M4 tail regulatory + join-path fix (0e87aa7) atop M5 (46ed529 simdev, 3c3092c SDIO model + selftest, 7f44edd SPI model, 045b307 suite extension) atop M4 (de97a0e ESS fix, 479c624 join, d353a18 data, 77891db power-save) atop M3 (479ee2f); tree clean post-commit (.scratch session handoff untracked)
-Current milestone / next unchecked acceptance criterion: M0-M5 DONE + M4 tail DONE (regulatory readback/SET hardware-verified; join-path split-brain fixed — iw dev wlan1 link shows Connected, zero new kernel WARNs across join/disconnect/rejoin/DHCP). M4 REMAINING (design-gated): WPA2-PSK (ADR 0014 proposed — needs A/B/C decision), HCI (optional). Then M6 (recovery). M2-UART BLOCKED (J-Link physical access — user).
+Project SHA / branch / dirty files: master; M6 recovery + diagnostics (704b7f4 scenarios/counters/fixes, 5f71018 teardown disconnect) atop M4 tail regulatory + join-path fix (0e87aa7) atop M5 (46ed529 simdev, 3c3092c SDIO model + selftest, 7f44edd SPI model, 045b307 suite extension) atop M4 (de97a0e ESS fix, 479c624 join, d353a18 data, 77891db power-save) atop M3 (479ee2f); tree clean post-commit (.scratch session handoff untracked)
+Current milestone / next unchecked acceptance criterion: M0-M6 DONE (M6 recovery + diagnostics hardware-verified; ADR 0015 — selftest all PASS 11x2 backends, stats node live, unplug/replug during TX and scan clean with zero new WARNs, four clean reload cycles). M4 REMAINING (design-gated): WPA2-PSK (ADR 0014 proposed — needs A/B/C decision), HCI (optional). M2-UART BLOCKED (J-Link physical access — user). Suspend/resume deferred (user go-ahead).
 Pi model / uname -r / header package / module vermagic: Raspberry Pi 4 Model B Rev 1.4 (8 GB, Debian 13 trixie) / 6.18.65+rpt-rpi-v8 / linux-headers-6.18.65-1+rpt1 / e80211.ko vermagic = "6.18.65+rpt-rpi-v8 SMP preempt mod_unload modversions aarch64"
 Peer board / firmware SHA or image ID / NCS version / route profile: nRF7002 DK / build-notfm (no TF-M) from b26bf3eca4 source / NCS v3.4.3 + Zephyr 4.4.2 / USB CDC ACM profile; board NOW bound to native e80211_usb (was stock cdc_acm /dev/ttyACM0)
 Transport / physical identity / peer ifindex / negotiated mask: native USB CDC ACM (e80211_usb, ctrl intf 1-1.1:1.0 + data 1-1.1:1.1) / peer ifindex 1 (wlan0, MTU 1500, mac 62:34:56:78:9a:bc) / mask 0x019F
 Last working wire fixture / source symbol / regeneration command: native USB gates (dmesg): proto-version v1.2; enum wlan0 idx1 type1 mtu1500 mac 62:34:56:78:9a:bc; wifi-version present=1 0.0.0; PI query 17 00 00 00 -> 27 00 00 04 01 9f 01 NN; CRC32C "123456789"=0xE3069283
 Linux files changed / peer handler and proto variant: linux/ = Kbuild, Makefile, core.c, e80211_{types,crc,link,stream,pb,proto,bus,mock,usb,cfg80211}.{h,c}, e80211_transport.h, tests/; peer device/{wifi_mgmt_proxy,net_if_mgmt_proxy,multiplexer}.c
-Last command / observed result / hardware or simulation / log path: fresh join after rmmod/insmod: wpa_supplicant COMPLETED, iw dev wlan1 link "Connected to <lab AP BSSID> (on wlan1)", udhcpc lease 10.0.0.198, dmesg WARN count unchanged across join/disconnect/reconnect; regulatory: "regulatory readback: country US, 42 channel entries", iw reg get per-channel US rules (DFS + NO-IR), iw reg set DE/US -> "confirmed by firmware" / hardware (real nRF7002 DK, native USB) / this session
-Blocker and exact evidence that would resolve it: M2 UART-profile firmware needs a J-Link reflash (J-Link on dev machine SN 852000646; board at the Pi) — physical access, user decision. WPA2-PSK gated on ADR 0014 decision (A: firmware accepts PMK association / B: provisioning path / C: keep -EOPNOTSUPP). GET_WIFI_VERSION (id 7) returns present=1 but 0.0.0 — recorded missing primitive, not a host blocker.
-Next command and expected output: M6 (recovery scenarios: queue saturation, late replies, peer reboot, attach/detach, unplug mid-scan/TX, suspend/resume, loaded teardown; counters + sanitized diagnostics; clean-checkout reproducible build). WPA2-PSK after the ADR 0014 decision; HCI optional. UART-bus parity deferred to J-Link access.
+Last command / observed result / hardware or simulation / log path: M6 hardware recovery — authorized-toggle unplug during TX and during an active scan: clean detach, reclaim from cdc_acm (unbind + bind e80211_usb), rejoin COMPLETED, fresh scan 35 BSS, zero new kernel WARNs; model selftest all PASS (11 scenarios x 2 backends); /sys/kernel/debug/e80211_stats counters track live traffic / hardware (real nRF7002 DK, native USB) + Pi / this session
+Blocker and exact evidence that would resolve it: WPA2-PSK gated on ADR 0014 decision (A: firmware accepts PMK association / B: provisioning path / C: keep -EOPNOTSUPP). M2 UART-profile firmware needs a J-Link reflash (J-Link on dev machine SN 852000646; board at the Pi) — physical access, user decision. System suspend/resume on the live Pi deferred (remote-access risk — user go-ahead). GET_WIFI_VERSION (id 7) returns present=1 but 0.0.0 — recorded missing primitive, not a host blocker.
+Next command and expected output: clean-checkout reproducible build verification (git archive HEAD -> Pi -> W=1 build + userspace suites + selftest). Then WPA2-PSK after the ADR 0014 decision; HCI optional; UART parity deferred to J-Link access.
 ```
 
 ## M0 evidence (2026-12-09)
@@ -237,3 +237,57 @@ Commit `0e87aa7` (atop M5). Hardware-verified on the real nRF7002 DK
   DISCONNECTED, iw Not connected) / `wpa_cli reconnect` (stale association
   present) / DHCP lease; test_proto 140 checks green (iface-status
   round-trip incl. rssi −50 sign extension); W=1 clean.
+
+## M6 complete — recovery + diagnostics (2026-12-09)
+
+Commits `704b7f4f4` (scenarios + diagnostics + link-core fixes) and
+`5f71018aa` (teardown disconnect); ADR 0015. Hardware-verified on the real
+nRF7002 DK (native USB); Pi RPi4 8 GB, `6.18.65+rpt-rpi-v8`.
+
+- **Diagnostics**: module-wide link-engine counters at
+  `/sys/kernel/debug/e80211_stats` — rx frames/acks/drops, tx frames,
+  OUT_OF_BUFFERS retries, resyncs, request ok/timeout/ebusy, link events +
+  latest link-state snapshot. Module-static storage; the node is removed at
+  module exit (readers never outlive the data). Sanitized by design —
+  protocol statistics only, never SSIDs/BSSIDs/payloads. Counters verified
+  live (they track real join/scan traffic).
+- **Recovery scenarios** (model_test, identical over SDIO + SPI, all PASS —
+  11 scenarios × 2 backends): stale frame queued ahead of a request (filter
+  rejects → notification, correlation intact); late duplicate with nothing
+  pending; deaf-device timeout + recovery (new simdev `set_silent`);
+  peer-reboot seq desync → resync + retry; OUT_OF_BUFFERS saturation
+  (within the 5-retry budget recovers, beyond → `-EBUSY`, link healthy
+  after); teardown with frames queued.
+- **Link-core fixes the scenarios exposed**:
+  - RX prefilter: `bus_rx_frame` no longer parks notifications in the
+    single rx slot while a request is pending — a back-to-back frame
+    overwrote and lost the first (deterministic under SDIO block-window
+    delivery); non-response frames dispatch from the RX path now.
+    `bus_sync` clears stale request filters (the PI answer is never
+    misclassified).
+  - Module-init contract: selftests run before `usb_init`; init returns
+    `-EINVAL` on failure. A positive failure count was read as success →
+    half-torn-down module (driver deregistered, stats node gone) → double
+    `usb_deregister` on unload → klist NULL oops + stuck `EBUSY` requiring
+    a Pi reboot.
+  - Teardown disconnect: transport death while connected synthesizes
+    `cfg80211_disconnected` (the firmware can no longer send one) — fixes
+    `WARN_ON(current_bss)` (`_cfg80211_unregister_wdev`,
+    net/wireless/core.c:1426) on every detach-while-connected and informs
+    supplicants.
+- **Hardware recovery** (sysfs `authorized` toggle = software unplug):
+  unplug during TX → clean detach; re-plug → **stock `cdc_acm` wins the
+  driver match on re-enumeration** → host-side reclaim (unbind both
+  interfaces, bind `e80211_usb` — it claims the data sibling) → link up +
+  station registered → rejoin COMPLETED → unplug during scan → scan dies
+  cleanly, fresh scan after reclaim = 35 BSS. **Zero new kernel WARNs**;
+  four clean unload/reload cycles, no oopses.
+- **Lab operations** (Pi): `/tmp` is tmpfs — AP configs + scripts live in
+  `~/lab-backup/` (hostapd/dnsmasq/wpa/udhcpc configs + `lab-up.sh` /
+  `lab-down.sh`; NOT in the repo — configs carry the lab SSID). Cold boot:
+  `cdc_acm` grabs the RCP at enumeration → BOARD_PREP unbinds both
+  interfaces before insmod (driver registration then probes them); fresh
+  boots also soft-block WLAN → `rfkill unblock all` first.
+- **Deferred (flagged, not blocked)**: system suspend/resume on the live
+  Pi (remote-access risk — needs user go-ahead); physical J-Link UART
+  parity (board at the Pi, J-Link on the dev machine).

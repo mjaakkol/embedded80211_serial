@@ -1,11 +1,37 @@
 # Linux host integration (cfg80211)
 
-Status: **planning**. This directory holds the plan for a Linux cfg80211 driver
-against the `embedded80211` link protocol ("cfg80211_serial"). Phases 1–2 of the
-driver mission — requirements discovery and Linux wireless architecture — are
-complete and documented below (2026-11-10). Phases 3–17 are future work
-([§4 Roadmap](#4-roadmap-phases-3-17)). No driver code exists yet; the
+Status: **implemented (M0–M6, hardware-verified)** — the driver planned
+below was built and verified on the real nRF7002 DK; live status, milestone
+evidence, and lab recovery procedures are in [STATUS.md](STATUS.md). What
+follows is the original planning document (Phases 1–2, 2026-11-10), kept as
+design history: where the shipped code diverges from the plan (e.g. the
+handwritten kernel-native protobuf codec replaces nanopb codegen), the code,
+STATUS.md, and the ADRs in `docs/decisions/` are authoritative. The
 constraints in [AGENTS.md](AGENTS.md) apply to all of it.
+
+Implementation summary (evidence in STATUS.md):
+
+- **Link engine** (`e80211_bus.c`): handshake, 4-bit seq, ACK/error-ACKs,
+  bounded retry/resync (one re-handshake + retry on INCORRECT_SEQ /
+  LENGTH_TOO_LONG; 5×20 ms on OUT_OF_BUFFERS then `-EBUSY`), per-request
+  timeouts, per-type port dispatch. Transport-agnostic: USB CDC-ACM (M2) +
+  SDIO/SPI models (M5).
+- **cfg80211 station** (`e80211_cfg80211.c`): wiphy + Ethernet netdev,
+  wildcard scan, open-network join (WPA2-PSK pending the ADR 0014 decision),
+  data path, power save, regulatory readback/SET (ADR 0005 D12), join BSSID
+  readback, synthesized disconnect on transport teardown.
+- **Diagnostics** (M6, ADR 0015): read-only counters at
+  `/sys/kernel/debug/e80211_stats` — rx/tx frames, acks, drops, retries,
+  resyncs, request outcomes, link events/state. Sanitized by design
+  (protocol statistics only).
+- **Recovery** (M6, ADR 0015): scenario suite on the model backends
+  (stale/late frames, deaf-device timeout, peer-reboot resync, buffer
+  saturation, loaded teardown) + hardware unplug/replug verification with
+  zero kernel WARNs. Operational note: the device presents as CDC-ACM —
+  after a cold boot or re-enumeration stock `cdc_acm` grabs the interfaces;
+  reclaim them (unbind + bind `e80211_usb`; production: udev rule) before
+  loading. Fresh boots also soft-block WLAN (`rfkill unblock all`).
+
 ## 1. Background: the cfg80211_serial link protocol
 
 The device (nRF7002 DK: nRF5340 app core + nRF70 radio core, NCS v3.4.1) exposes
