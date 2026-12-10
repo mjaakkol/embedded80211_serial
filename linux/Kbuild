@@ -13,6 +13,7 @@ obj-m += e80211.o
 e80211-y += core.o
 e80211-y += e80211_crc.o
 e80211-y += e80211_bus.o
+e80211-y += e80211_stats.o
 e80211-y += e80211_mock.o
 e80211-y += e80211_simdev.o
 e80211-y += e80211_sdio_model.o

@@ -34,6 +34,7 @@ struct e80211_simdev {
 	size_t	resp_len;
 	int	inject_oob;
 	bool	inject_incorrect_seq;
+	bool		silent;	/* deaf mode: consume, answer nothing (M6) */
 	u8	dev_seq;		/* device->host TX seq (unchecked by host) */
 
 	/* Captured host->device frames (complete serialized frames). */
@@ -132,6 +133,10 @@ int e80211_simdev_rx(struct e80211_simdev *d, const u8 *frame, size_t len)
 	} else if (hdr.length == 0) {
 		/* Host ACK of a device frame: captured, nothing to answer. */
 		rc = 0;
+	} else if (d->silent) {
+		/* Deaf mode (M6): consume, answer nothing — the host must
+		 * time out. The handshake still answers (checked above). */
+		rc = 0;
 	} else if (d->inject_oob > 0) {
 		d->inject_oob--;
 		rc = simdev_enqueue(d, hdr.type, 1, hdr.seq,
@@ -214,6 +219,13 @@ void e80211_simdev_inject_incorrect_seq(struct e80211_simdev *d)
 {
 	mutex_lock(&d->lock);
 	d->inject_incorrect_seq = true;
+	mutex_unlock(&d->lock);
+}
+
+void e80211_simdev_set_silent(struct e80211_simdev *d, bool silent)
+{
+	mutex_lock(&d->lock);
+	d->silent = silent;
 	mutex_unlock(&d->lock);
 }
 

@@ -14,6 +14,7 @@
 #include "e80211_mock.h"
 #include "e80211_model_test.h"
 #include "e80211_usb.h"
+#include "e80211_stats.h"
 
 #define E80211_CRC_CHECK_WANT 0xE3069283u
 
@@ -35,24 +36,34 @@ static int __init e80211_init(void)
 	if (crc != E80211_CRC_CHECK_WANT)
 		return -EINVAL;
 
+	e80211_stats_init();
+
+	/* Self-tests run before the USB transport registers: they use the
+	 * mock / model peers only, and a failing self-test must not leave
+	 * the driver registered while the board is probing (module
+	 * rollback would race the async probe). */
+	if (selftest) {
+		rc = e80211_mock_selftest();
+		if (rc) {
+			e80211_stats_exit();
+			/* Module init must return 0 or a negative errno;
+			 * a positive failure count would read as success
+			 * and leave a half-torn-down module loaded. */
+			return -EINVAL;
+		}
+		rc = e80211_model_selftest();
+		if (rc) {
+			e80211_stats_exit();
+			return -EINVAL;
+		}
+	}
+
 	rc = e80211_usb_init();
 	if (rc) {
 		pr_err("embedded80211: USB transport registration failed %d\n",
 		       rc);
+		e80211_stats_exit();
 		return rc;
-	}
-
-	if (selftest) {
-		rc = e80211_mock_selftest();
-		if (rc) {
-			e80211_usb_exit();
-			return rc;
-		}
-		rc = e80211_model_selftest();
-		if (rc) {
-			e80211_usb_exit();
-			return rc;
-		}
 	}
 	return 0;
 }
@@ -60,6 +71,7 @@ static int __init e80211_init(void)
 static void __exit e80211_exit(void)
 {
 	e80211_usb_exit();
+	e80211_stats_exit();
 	pr_info("embedded80211 linux host: unloaded\n");
 }
 

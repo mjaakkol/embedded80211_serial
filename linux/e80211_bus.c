@@ -43,6 +43,7 @@
 #include "e80211_bus.h"
 #include "e80211_link.h"
 #include "e80211_crc.h"
+#include "e80211_stats.h"
 
 #define E80211_BUS_SYNC_RETRIES		3
 #define E80211_BUS_SYNC_TIMEOUT_MS	200U
@@ -111,13 +112,17 @@ static int bus_send_raw_locked(struct e80211_bus *bus,
 {
 	u8 *frame = bus->tx_buf;
 	u64 deadline = e80211_boot_ms() + E80211_BUS_TX_DEADLINE_MS;
+	int rc;
 
 	e80211_header_encode(hdr, frame);
 	if (len > 0)
 		memcpy(frame + E80211_HEADER_LEN, payload, len);
 
-	return bus->t->ops->send_frame(bus->t, frame,
-				       E80211_HEADER_LEN + len, deadline);
+	rc = bus->t->ops->send_frame(bus->t, frame, E80211_HEADER_LEN + len,
+				      deadline);
+	if (rc == 0)
+		atomic_inc(&e80211_stats.tx_frames);
+	return rc;
 }
 
 /* Host ACK of a device->host data frame: zero-length, echoing the received
@@ -151,14 +156,20 @@ static int bus_rx_frame(struct e80211_bus *bus, const u8 *frame, size_t len)
 	void *user;
 	bool pending;
 
-	if (len < E80211_HEADER_LEN)
+	if (len < E80211_HEADER_LEN) {
+		atomic_inc(&e80211_stats.rx_drops);
 		return -EINVAL;
+	}
 
 	e80211_header_decode(frame, &hdr);
-	if (hdr.type >= E80211_TYPE_COUNT)
+	if (hdr.type >= E80211_TYPE_COUNT) {
+		atomic_inc(&e80211_stats.rx_drops);
 		return -EINVAL;
-	if (e80211_validate_rx(&hdr) != 0)
+	}
+	if (e80211_validate_rx(&hdr) != 0) {
+		atomic_inc(&e80211_stats.rx_drops);
 		return -EINVAL;
+	}
 
 	payload = frame + E80211_HEADER_LEN;
 	plen = hdr.length;
@@ -166,18 +177,28 @@ static int bus_rx_frame(struct e80211_bus *bus, const u8 *frame, size_t len)
 	if (hdr.crc) {
 		u32 expected, actual;
 
-		if (len < E80211_HEADER_LEN + plen + E80211_CRC_LEN)
+		if (len < E80211_HEADER_LEN + plen + E80211_CRC_LEN) {
+			atomic_inc(&e80211_stats.rx_drops);
 			return -EINVAL;
+		}
 		expected = ((u32)frame[E80211_HEADER_LEN + plen] << 24) |
 			   ((u32)frame[E80211_HEADER_LEN + plen + 1] << 16) |
 			   ((u32)frame[E80211_HEADER_LEN + plen + 2] << 8) |
 			    (u32)frame[E80211_HEADER_LEN + plen + 3];
 		actual = e80211_frame_crc(frame, payload, plen);
-		if (expected != actual)
+		if (expected != actual) {
+			atomic_inc(&e80211_stats.rx_drops);
 			return -EINVAL;	/* drop: no dispatch, no ACK */
+		}
 	} else if (len < E80211_HEADER_LEN + plen) {
+		atomic_inc(&e80211_stats.rx_drops);
 		return -EINVAL;
 	}
+
+	if (plen == 0)
+		atomic_inc(&e80211_stats.rx_acks);
+	else
+		atomic_inc(&e80211_stats.rx_frames);
 
 	/* ACK of a device data frame (keep the link symmetric). */
 	if (plen > 0 && !hdr.no_ack)
@@ -190,6 +211,26 @@ static int bus_rx_frame(struct e80211_bus *bus, const u8 *frame, size_t len)
 		memcpy(bus->rx_buf, payload, n);
 	bus->last_hdr = hdr;
 	bus->last_len = plen;
+
+	/* Prefilter notifications: while a request is pending, any frame
+	 * that is not its response (a different type, or the same type
+	 * rejected by the requester's filter) is dispatched to its port
+	 * right here instead of occupying the single rx slot — a
+	 * back-to-back frame would otherwise overwrite and lose it before
+	 * the requester consumes it (M6 stale-frame scenario; SDIO
+	 * block-window delivery makes the race easy to hit). The filter
+	 * must be a pure, non-blocking discriminator. */
+	if (plen > 0 && pending &&
+	    ((int)hdr.type != bus->req_type ||
+	     (bus->req_matches &&
+	      !bus->req_matches(bus->rx_buf, n, bus->req_user)))) {
+		cb = bus->port[hdr.type].cb;
+		user = bus->port[hdr.type].user;
+		mutex_unlock(&bus->lock);
+		if (cb)
+			cb(bus->rx_buf, n, user);
+		return 0;
+	}
 
 	if (plen == 0) {
 		/* Zero-length ACK: only a pending requester cares. */
@@ -225,6 +266,8 @@ static void bus_resume_rx(struct e80211_bus *bus)
 static void bus_link_down(struct e80211_bus *bus, int cause)
 {
 	bus->link_up = false;
+	e80211_stats.link_up = false;
+	atomic_inc(&e80211_stats.link_events);
 	pr_err("e80211: link down (cause %d)\n", cause);
 	/* Wake any pending requester so it observes the failure. */
 	mutex_lock(&bus->lock);
@@ -259,6 +302,11 @@ static int bus_sync(struct e80211_bus *bus)
 		bus->rx_available = false;
 		bus->request_pending = true;
 		bus->req_type = E80211_PROTOCOL_INFO;
+		/* The handshake carries no response filter: clear any
+		 * stale one from a prior request so the RX-path prefilter
+		 * does not misclassify the PI answer as a notification. */
+		bus->req_matches = NULL;
+		bus->req_user = NULL;
 		mutex_unlock(&bus->lock);
 
 		mutex_lock(&bus->tx_lock);
@@ -362,6 +410,11 @@ int e80211_bus_open(struct e80211_bus *bus)
 	}
 
 	bus->opened = true;
+	e80211_stats.link_up = true;
+	e80211_stats.proto_ver = bus->protocol_version;
+	e80211_stats.supported_mask = bus->supported_types;
+	e80211_stats.next_seq = bus->tx_seq;
+	atomic_inc(&e80211_stats.link_events);
 	pr_info("e80211: link up (proto v%u, mask 0x%04x, next seq %u)\n",
 		bus->protocol_version, bus->supported_types, bus->tx_seq);
 	return 0;
@@ -372,6 +425,8 @@ void e80211_bus_close(struct e80211_bus *bus)
 		return;
 	bus->opened = false;
 	bus->link_up = false;
+	e80211_stats.link_up = false;
+	atomic_inc(&e80211_stats.link_events);
 	/* Wake any waiter, then stop the transport. */
 	mutex_lock(&bus->lock);
 	bus->rx_available = true;
@@ -506,6 +561,7 @@ int e80211_bus_request(struct e80211_bus *bus, int type, const u8 *req,
 			}
 			if (!wait_event_timeout(bus->rx_wq, bus->rx_available,
 						msecs_to_jiffies(timeout_ms))) {
+				atomic_inc(&e80211_stats.req_timeout);
 				rc = -ETIMEDOUT;
 				goto out;
 			}
@@ -537,6 +593,7 @@ int e80211_bus_request(struct e80211_bus *bus, int type, const u8 *req,
 						goto out;
 					}
 					resynced = true;
+					atomic_inc(&e80211_stats.resyncs);
 					break;	/* resend */
 				}
 				if (last.error == E80211_OUT_OF_BUFFERS) {
@@ -544,10 +601,12 @@ int e80211_bus_request(struct e80211_bus *bus, int type, const u8 *req,
 					 * consume the seq — roll back and
 					 * resend the same seq. */
 					if (buf_retries >= E80211_BUS_BUF_RETRIES) {
+						atomic_inc(&e80211_stats.req_ebusy);
 						rc = -EBUSY;
 						goto out;
 					}
 					buf_retries++;
+					atomic_inc(&e80211_stats.tx_retries);
 					mutex_lock(&bus->tx_lock);
 					bus->tx_seq = e80211_seq_prev(bus->tx_seq);
 					mutex_unlock(&bus->tx_lock);
@@ -588,6 +647,7 @@ int e80211_bus_request(struct e80211_bus *bus, int type, const u8 *req,
 					memcpy(resp, local, n);
 					*resp_len = n;
 				}
+				atomic_inc(&e80211_stats.req_ok);
 				rc = 0;
 				goto out;
 			}

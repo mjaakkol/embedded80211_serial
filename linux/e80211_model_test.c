@@ -365,6 +365,207 @@ static void test_m34_fixtures(const struct e80211_model_backend *be)
 	be->destroy(model);
 }
 
+/* ---- M6 recovery scenarios ---- */
+
+/* Minimal field-1 varint request-id filter (single-byte values) — the same
+ * discrimination the driver uses, so a test can tell the wanted response
+ * apart from a stale same-type frame. */
+static int req_id_filter(const u8 *payload, size_t len, void *user)
+{
+	return len >= 2 && payload[0] == 0x08 &&
+	       payload[1] == *(const u8 *)user;
+}
+
+/* M6: a stale same-type frame queued ahead of a request must not corrupt
+ * the correlation (the filter rejects it -> notification, request proceeds);
+ * a duplicate frame arriving late — with nothing pending — must be safe,
+ * and the link must keep serving requests afterwards. */
+static void test_stale_and_late_frames(const struct e80211_model_backend *be)
+{
+	void *model;
+	struct e80211_bus *bus;
+	struct e80211_simdev *dev;
+	static const u8 req[4] = { 0x08, 0x01, 0x12, 0x04 };
+	static const u8 canned[2] = { 0x08, 0x01 };	/* request_id 1 */
+	static const u8 stale[2] = { 0x08, 0x63 };	/* request_id 99 */
+	u8 id = 1;
+	u8 resp[64];
+	size_t resp_len = sizeof(resp);
+	unsigned int notified = 0;
+	int rc, i;
+
+	model = model_open(be, &bus, &dev);
+	if (!model)
+		return;
+	MODEL_EXPECT(e80211_bus_register_handler(bus, E80211_WIFI_MGMT,
+						notif_cb, &notified) == 0,
+		    "%s register rc", be->name);
+	e80211_simdev_set_response(dev, canned, sizeof(canned));
+	rc = e80211_simdev_inject_unsolicited(dev, E80211_WIFI_MGMT, 1,
+						stale, sizeof(stale));
+	MODEL_EXPECT(rc == 0, "%s inject stale rc=%d", be->name, rc);
+	rc = e80211_bus_request(bus, E80211_WIFI_MGMT, req, sizeof(req),
+				resp, &resp_len, 2000, req_id_filter, &id);
+	MODEL_EXPECT(rc == 0, "%s request with stale queued rc=%d",
+		    be->name, rc);
+	for (i = 0; i < 300 && !notified; i++)
+		msleep(1);
+	MODEL_EXPECT(notified == 1, "%s stale not dispatched (%u)",
+		    be->name, notified);
+
+	/* Late duplicate: same payload, nothing pending -> notification,
+	 * no state damage; the next request still works. */
+	rc = e80211_simdev_inject_unsolicited(dev, E80211_WIFI_MGMT, 1,
+						canned, sizeof(canned));
+	MODEL_EXPECT(rc == 0, "%s inject late rc=%d", be->name, rc);
+	for (i = 0; i < 300 && notified < 2; i++)
+		msleep(1);
+	MODEL_EXPECT(notified == 2, "%s late not dispatched (%u)",
+		    be->name, notified);
+	resp_len = sizeof(resp);
+	rc = e80211_bus_request(bus, E80211_WIFI_MGMT, req, sizeof(req),
+				resp, &resp_len, 2000, req_id_filter, &id);
+	MODEL_EXPECT(rc == 0, "%s request after late rc=%d", be->name, rc);
+	e80211_bus_destroy(bus);
+	be->destroy(model);
+}
+
+/* M6: a deaf device times out the request without hurting the link; after
+ * it recovers, the next request succeeds. */
+static void test_silent_timeout_recovery(const struct e80211_model_backend *be)
+{
+	void *model;
+	struct e80211_bus *bus;
+	struct e80211_simdev *dev;
+	static const u8 req[4] = { 0x08, 0x05, 0x00, 0x00 };
+	static const u8 canned[2] = { 0x08, 0x01 };
+	u8 resp[64];
+	size_t resp_len = sizeof(resp);
+	int rc;
+
+	model = model_open(be, &bus, &dev);
+	if (!model)
+		return;
+	e80211_simdev_set_silent(dev, true);
+	rc = e80211_bus_request(bus, E80211_WIFI_MGMT, req, sizeof(req),
+				resp, &resp_len, 50, NULL, NULL);
+	MODEL_EXPECT(rc == -ETIMEDOUT, "%s silent request rc=%d", be->name, rc);
+	e80211_simdev_set_silent(dev, false);
+	e80211_simdev_set_response(dev, canned, sizeof(canned));
+	resp_len = sizeof(resp);
+	rc = e80211_bus_request(bus, E80211_WIFI_MGMT, req, sizeof(req),
+				resp, &resp_len, 2000, NULL, NULL);
+	MODEL_EXPECT(rc == 0, "%s recovery request rc=%d", be->name, rc);
+	e80211_bus_destroy(bus);
+	be->destroy(model);
+}
+
+/* M6: peer reboot — after real traffic advanced the host seq, the device
+ * rejects it (INCORRECT_SEQUENCE); the bus must re-handshake (resync) and
+ * the retried request must succeed, link healthy afterwards. */
+static void test_peer_reboot_resync(const struct e80211_model_backend *be)
+{
+	void *model;
+	struct e80211_bus *bus;
+	struct e80211_simdev *dev;
+	static const u8 req[4] = { 0x08, 0x07, 0x3a, 0x00 };
+	static const u8 canned[2] = { 0x08, 0x01 };
+	u8 resp[64];
+	size_t resp_len = sizeof(resp);
+	int rc, i;
+
+	model = model_open(be, &bus, &dev);
+	if (!model)
+		return;
+	e80211_simdev_set_response(dev, canned, sizeof(canned));
+	for (i = 0; i < 3; i++) {
+		resp_len = sizeof(resp);
+		rc = e80211_bus_request(bus, E80211_WIFI_MGMT, req,
+					sizeof(req), resp, &resp_len,
+					1000, NULL, NULL);
+		MODEL_EXPECT(rc == 0, "%s warmup %d rc=%d", be->name, i, rc);
+	}
+	e80211_simdev_inject_incorrect_seq(dev);
+	resp_len = sizeof(resp);
+	rc = e80211_bus_request(bus, E80211_WIFI_MGMT, req, sizeof(req),
+				resp, &resp_len, 2000, NULL, NULL);
+	MODEL_EXPECT(rc == 0, "%s resync+retry rc=%d", be->name, rc);
+	resp_len = sizeof(resp);
+	rc = e80211_bus_request(bus, E80211_WIFI_MGMT, req, sizeof(req),
+				resp, &resp_len, 2000, NULL, NULL);
+	MODEL_EXPECT(rc == 0, "%s post-resync rc=%d", be->name, rc);
+	e80211_bus_destroy(bus);
+	be->destroy(model);
+}
+
+/* M6: OUT_OF_BUFFERS saturation — within the retry budget the request
+ * recovers; beyond it the bus reports -EBUSY and the link stays healthy
+ * for the next request. */
+static void test_out_of_buffers_saturation(const struct e80211_model_backend *be)
+{
+	void *model;
+	struct e80211_bus *bus;
+	struct e80211_simdev *dev;
+	static const u8 req[4] = { 0x08, 0x03, 0x00, 0x00 };
+	static const u8 canned[2] = { 0x08, 0x01 };
+	u8 resp[64];
+	size_t resp_len = sizeof(resp);
+	int rc;
+
+	model = model_open(be, &bus, &dev);
+	if (!model)
+		return;
+	e80211_simdev_set_response(dev, canned, sizeof(canned));
+	e80211_simdev_inject_out_of_buffers(dev, 3);
+	rc = e80211_bus_request(bus, E80211_WIFI_MGMT, req, sizeof(req),
+				resp, &resp_len, 5000, NULL, NULL);
+	MODEL_EXPECT(rc == 0, "%s within budget rc=%d", be->name, rc);
+	e80211_simdev_inject_out_of_buffers(dev, 9);
+	resp_len = sizeof(resp);
+	rc = e80211_bus_request(bus, E80211_WIFI_MGMT, req, sizeof(req),
+				resp, &resp_len, 5000, NULL, NULL);
+	MODEL_EXPECT(rc == -EBUSY, "%s exhausted rc=%d", be->name, rc);
+	/* Three drops remain queued — still within budget. */
+	resp_len = sizeof(resp);
+	rc = e80211_bus_request(bus, E80211_WIFI_MGMT, req, sizeof(req),
+				resp, &resp_len, 5000, NULL, NULL);
+	MODEL_EXPECT(rc == 0, "%s after exhaustion rc=%d", be->name, rc);
+	e80211_bus_destroy(bus);
+	be->destroy(model);
+}
+
+/* M6: teardown under load — remove the backend while device frames are
+ * queued; the request must fail cleanly and destroy must not crash. */
+static void test_teardown_with_pending_frames(const struct e80211_model_backend *be)
+{
+	void *model;
+	struct e80211_bus *bus;
+	struct e80211_simdev *dev;
+	static const u8 req[4] = { 0x08, 0x07, 0x00, 0x00 };
+	static const u8 data[4] = { 0xde, 0xad, 0xbe, 0xef };
+	u8 resp[64];
+	size_t resp_len = sizeof(resp);
+	unsigned int notified = 0;
+	int rc, i;
+
+	model = model_open(be, &bus, &dev);
+	if (!model)
+		return;
+	MODEL_EXPECT(e80211_bus_register_handler(bus, E80211_WIFI_DATA,
+						notif_cb, &notified) == 0,
+		    "%s register rc", be->name);
+	for (i = 0; i < 8; i++)
+		e80211_simdev_inject_unsolicited(dev, E80211_WIFI_DATA, 0,
+						 data, sizeof(data));
+	/* Removal races the host-read delivery of the queued frames. */
+	be->remove(model);
+	rc = e80211_bus_request(bus, E80211_WIFI_MGMT, req, sizeof(req),
+				resp, &resp_len, 100, NULL, NULL);
+	MODEL_EXPECT(rc != 0, "%s request after removal rc=%d", be->name, rc);
+	e80211_bus_destroy(bus);
+	be->destroy(model);
+}
+
 int e80211_model_selftest(void)
 {
 	model_fails = 0;
@@ -376,6 +577,11 @@ int e80211_model_selftest(void)
 	test_data(&sdio_backend);
 	test_m34_fixtures(&sdio_backend);
 	test_removal(&sdio_backend);
+	test_stale_and_late_frames(&sdio_backend);
+	test_silent_timeout_recovery(&sdio_backend);
+	test_peer_reboot_resync(&sdio_backend);
+	test_out_of_buffers_saturation(&sdio_backend);
+	test_teardown_with_pending_frames(&sdio_backend);
 	/* The identical suite over the SPI backend. */
 	test_handshake(&spi_backend);
 	test_request_response(&spi_backend);
@@ -383,6 +589,11 @@ int e80211_model_selftest(void)
 	test_data(&spi_backend);
 	test_m34_fixtures(&spi_backend);
 	test_removal(&spi_backend);
+	test_stale_and_late_frames(&spi_backend);
+	test_silent_timeout_recovery(&spi_backend);
+	test_peer_reboot_resync(&spi_backend);
+	test_out_of_buffers_saturation(&spi_backend);
+	test_teardown_with_pending_frames(&spi_backend);
 	/* SDIO-specific geometry test. */
 	test_sdio_block_boundary();
 

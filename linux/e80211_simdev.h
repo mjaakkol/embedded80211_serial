@@ -59,6 +59,10 @@ void e80211_simdev_set_response(struct e80211_simdev *d, const u8 *payload,
 void e80211_simdev_inject_out_of_buffers(struct e80211_simdev *d, int n);
 void e80211_simdev_inject_incorrect_seq(struct e80211_simdev *d);
 
+/* Deaf mode (M6 timeout scenarios): consume host frames but answer nothing
+ * (the PROTOCOL_INFO handshake still answers, so open / resync proceed). */
+void e80211_simdev_set_silent(struct e80211_simdev *d, bool silent);
+
 /* Queue an unsolicited device->host frame (notification / data) with no
  * host frame required. This is how the "RX with no application TX pending"
  * tests feed a model: inject, then let the host read deliver it. */
