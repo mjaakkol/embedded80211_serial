@@ -288,6 +288,12 @@ nRF7002 DK (native USB); Pi RPi4 8 GB, `6.18.65+rpt-rpi-v8`.
   `cdc_acm` grabs the RCP at enumeration → BOARD_PREP unbinds both
   interfaces before insmod (driver registration then probes them); fresh
   boots also soft-block WLAN → `rfkill unblock all` first.
+- **Binding / release / per-transport status**: the native driver owns both
+  CDC interfaces while loaded (ADR 0005 D4); releasing back to the stock
+  driver = `rmmod e80211`, then `echo 1-1.1:1.0 >
+  /sys/bus/usb/drivers/cdc_acm/bind` (or re-enumerate). Per-transport
+  status: USB hardware-verified (M2/M3/M4/M6); SDIO + SPI model-verified
+  (M5, identical suite); UART blocked on J-Link reflash (user).
 - **Deferred (flagged, not blocked)**: system suspend/resume on the live
   Pi (remote-access risk — needs user go-ahead); physical J-Link UART
   parity (board at the Pi, J-Link on the dev machine).
