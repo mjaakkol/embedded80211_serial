@@ -1,6 +1,6 @@
 # Common Link Protocol Test Suite
 
-This directory contains Zephyr unit tests for the embedded 802.11 serial common link protocol, including the multiplexer routing path.
+This directory contains Zephyr unit tests for the embedded 802.11 serial common link protocol, including the multiplexer routing path, the host-side bus framing primitives, and the device-side H4 HCI packet validator.
 
 ## Test Files
 
@@ -90,6 +90,26 @@ Single integrated test case that validates:
 - Mock interface registration success
 - Successful routed send path with payload/type integrity checks
 
+### 6. **bus_framing_test.c** — Bus Framing Primitives
+Tests the host-side link-protocol framing in `<embedded80211/bus.h>` (pure functions, no hardware; mirrors the cli_test MockPort unit tests):
+- Header encode/decode round-trip with exact wire bit layout (big-endian length)
+- Sequence wrap (15 → 0) via `bus_seq_next`
+- ACK frame and PROTOCOL_INFO response layout
+- TX validation: zero length only for PROTOCOL_INFO; oversize rejected (-EMSGSIZE)
+- RX validation: reserved bits, unknown type, oversize length
+- Host/device header agreement (encoded frame accepted by the device validator)
+- CRC bit placement (byte1 bit 0) and CRC32C check value (0xE3069283 for "123456789")
+
+**Coverage:** 13 tests.
+
+### 7. **bt_h4_validate_test.c** — BT H4 Packet Validation
+Tests the device-side H4 packet validator (`device/bt_h4_validate.c`):
+- CMD packets: length must equal `4 + plen`
+- ACL packets: standard H4 length `5 + dlen` — regression cover for the ACL off-by-one (the pre-fix firmware required `6 + dlen` and rejected every standard ACL packet emitted by the Linux host assembler and kernel `hci_uart`)
+- Only CMD and ACL accepted on the host→device path (SCO/EVT/ISO/unknown rejected)
+
+**Coverage:** 3 tests (see the ADR 0016 addendum in `docs/decisions/`).
+
 ## Running the Tests
 
 The canonical entry point is `run_tests.sh`, which builds and runs the suite
@@ -111,12 +131,14 @@ west run -d build
 
 | Category | Tests | Lines of Code |
 |----------|-------|---------------|
-| Protocol Core | 11 | ~220 |
-| Frame Parsing | 13 | ~240 |
-| Sequence Numbers | 3 | ~90 |
-| Error Handling | 16 | ~250 |
-| Multiplexer Path | 1 | ~120 |
-| **Total** | **44** | **~920** |
+| Protocol Core | 11 | 191 |
+| Frame Parsing | 13 | 250 |
+| Sequence Numbers | 3 | 56 |
+| Error Handling | 16 | 301 |
+| Multiplexer Path | 1 | 121 |
+| Bus Framing | 13 | 297 |
+| BT H4 Validation | 3 | 103 |
+| **Total** | **60** | **1,319** |
 
 ## Test Assertions
 
@@ -173,6 +195,9 @@ Tests are organized by complexity:
 2. **frame_parser_test.c** — Frame construction (building on structures)
 3. **sequence_number_test.c** — Sequence management (isolated)
 4. **error_handling_test.c** — Error conditions (high-level)
+5. **multiplexer_link_protocol_test.c** — Routed send path (integration)
+6. **bus_framing_test.c** — Host-side framing primitives (bus.h)
+7. **bt_h4_validate_test.c** — Device-side H4 validation (regression)
 
 ## Debugging Tests
 
@@ -193,3 +218,5 @@ These tests validate compliance with AGENTS.md specification:
 - ✅ Error conditions (4 types, 2-bit encoding)
 - ✅ Protocol information response fields
 - ✅ Multiplexer routed send path (single integrated test case)
+- ✅ Bus framing wire format (header layout, CRC bit, CRC32C check value, TX/RX validation)
+- ✅ H4 HCI packet validation (CMD 4+plen, ACL standard H4 5+dlen, CMD/ACL-only types)

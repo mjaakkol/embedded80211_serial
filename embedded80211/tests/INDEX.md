@@ -2,7 +2,7 @@
 
 ## Overview
 
-Comprehensive Zephyr unit test suite for the embedded 802.11 serial (cfg80211) common link protocol implementation. **44 test cases** covering protocol constants, frame structure, sequence behavior, error handling, and multiplexer routing.
+Comprehensive Zephyr unit test suite for the embedded 802.11 serial (cfg80211) common link protocol implementation. **60 test cases** across 7 suites covering protocol constants, frame structure, sequence behavior, error handling, multiplexer routing, bus framing primitives, and H4 HCI packet validation.
 
 ## Quick Links
 
@@ -13,16 +13,14 @@ Comprehensive Zephyr unit test suite for the embedded 802.11 serial (cfg80211) c
 ## Test Suite Summary
 
 ```
-Total Tests:        44
-Test Code:          ~920 lines
-Documentation:      615 lines
+Total Tests:        60 (7 suites)
+Test Code:          1,319 lines
 Expected Runtime:   <1 second
-AGENTS.md Coverage: 85%+ (core protocol)
 ```
 
 ## Test Organization
 
-### 1. Protocol Core Tests (8 tests)
+### 1. Protocol Core Tests (11 tests)
 **File:** `protocol_test.c`
 
 Validates protocol-level constants and definitions:
@@ -115,28 +113,62 @@ Tests error codes, error responses, and error conditions:
 
 ---
 
+### 6. Bus Framing Tests (13 tests)
+**File:** `bus_framing_test.c`
+
+Tests the host-side link-protocol framing primitives in `<embedded80211/bus.h>` (pure functions, no hardware; mirrors the cli_test MockPort unit tests):
+- Header encode/decode round-trip with exact wire bit layout (big-endian length)
+- Sequence wrap (15 → 0) via `bus_seq_next`
+- ACK frame and PROTOCOL_INFO response layout
+- TX validation: zero length only for PROTOCOL_INFO; oversize rejected (-EMSGSIZE)
+- RX validation: reserved bits, unknown type, oversize length
+- Host/device header agreement (encoded frame accepted by the device validator)
+- CRC bit placement (byte1 bit 0) and CRC32C check value (0xE3069283)
+
+**Key Tests:**
+- `test_header_roundtrip` — All fields survive encode→decode
+- `test_frame_crc_check_value` — CRC32C pinned check value
+- `test_host_device_header_agreement` — Encoded frame accepted by device validator
+
+---
+
+### 7. BT H4 Validation Tests (3 tests)
+**File:** `bt_h4_validate_test.c`
+
+Tests the device-side H4 packet validator (`device/bt_h4_validate.c`):
+- CMD packets: length must equal `4 + plen`
+- ACL packets: standard H4 length `5 + dlen` — regression cover for the ACL off-by-one (the pre-fix firmware required `6 + dlen` and rejected every standard ACL packet)
+- Only CMD and ACL accepted on the host→device path
+
+**Key Tests:**
+- `test_acl_standard_length` — 5+dlen accepted, ±1 byte rejected
+- `test_unsupported_types` — SCO/EVT/ISO/unknown rejected
+
 ## File Structure
 
 ```
 tests/
-├── SOURCE FILES (962 lines of test code)
-│   ├── protocol_test.c              (227 lines, 8 tests)
-│   ├── frame_parser_test.c          (237 lines, 13 tests)
-│   ├── sequence_number_test.c       (248 lines, 11 tests)
-│   └── error_handling_test.c        (250 lines, 16 tests)
+├── SOURCE FILES (1,319 lines of test code)
+│   ├── protocol_test.c              (191 lines, 11 tests)
+│   ├── frame_parser_test.c          (250 lines, 13 tests)
+│   ├── sequence_number_test.c       (56 lines, 3 tests)
+│   ├── error_handling_test.c        (301 lines, 16 tests)
+│   ├── multiplexer_link_protocol_test.c (121 lines, 1 test)
+│   ├── bus_framing_test.c           (297 lines, 13 tests)
+│   └── bt_h4_validate_test.c        (103 lines, 3 tests)
 │
-├── BUILD CONFIGURATION (36 lines)
+├── BUILD CONFIGURATION
 │   ├── CMakeLists.txt               Zephyr build system
 │   ├── prj.conf                     Minimal Zephyr config
 │   ├── app.overlay                  Device tree (empty)
 │   ├── build_tests.sh               Build helper script
-│   └── run_tests.sh                 Run helper script
+│   └── run_tests.sh                 Build + run helper (native_sim/native/64)
 │
-└── DOCUMENTATION (615 lines)
+└── DOCUMENTATION
     ├── INDEX.md                     This file
-    ├── QUICKSTART.md                (260 lines) → Start here
-    ├── README.md                    (204 lines) → Full details
-    └── TEST_REFERENCE.md            (151 lines) → Test catalog
+    ├── QUICKSTART.md                → Start here
+    ├── README.md                    → Full details
+    └── TEST_REFERENCE.md            → Test catalog
 ```
 
 ---
@@ -145,36 +177,28 @@ tests/
 
 ### 1-Minute Setup
 ```bash
-cd zephyr/tests
-chmod +x run_tests.sh
+cd embedded80211/tests   # from the repo root
 ./run_tests.sh
 ```
 
 ### Manual Setup
 ```bash
-cd zephyr/tests
-
-export ZEPHYR_BASE=/home/mikko/ncs/v3.4.3/zephyr
-export ZEPHYR_SDK_INSTALL_DIR=/home/mikko/ncs/toolchains/197d1ad490/opt/zephyr-sdk
-export ZEPHYR_TOOLCHAIN_VARIANT=zephyr
-
-west build -p always -b qemu_cortex_m3 .
-
-# Run
-cd build/tests
-west build -t run
+source /path/to/ncs/env.sh   # NCS v3.4.3 (sets ZEPHYR_BASE etc.)
+cd embedded80211/tests
+west build -p always -d build -b native_sim/native/64 .
+cd build/tests && west build -t run
 ```
 
 ### Run Specific Tests
 ```bash
-# Protocol tests only
-ctest -R "protocol_core" -V --test-dir build
+# One suite
+./build/tests/zephyr/zephyr.exe -test=bus_framing
 
-# Sequence tests only
-ctest -R "sequence_numbers" -V --test-dir build
+# One test case
+./build/tests/zephyr/zephyr.exe -test=bt_h4_validate::test_acl_standard_length
 
-# Single test
-ctest -R "test_sequence_wraparound" -V --test-dir build
+# List all test cases
+./build/tests/zephyr/zephyr.exe -list
 ```
 
 ---
@@ -218,7 +242,7 @@ ctest -R "test_sequence_wraparound" -V --test-dir build
 
 ### For Reference (lookup)
 → [TEST_REFERENCE.md](TEST_REFERENCE.md)
-- All 44 test cases cataloged
+- All 60 test cases cataloged
 - Test IDs (PRO-001, etc.)
 - Assertions in each test
 - Coverage matrix
@@ -229,42 +253,45 @@ ctest -R "test_sequence_wraparound" -V --test-dir build
 
 ### Code Volume
 ```
-Source Code:        962 lines (4 test files)
-Configuration:       36 lines (3 config files)
-Documentation:      615 lines (3 docs + this index)
-Total:            1,613 lines
+Source Code:        1,319 lines (7 test files)
+Configuration:       ~50 lines (CMakeLists, prj.conf, app.overlay)
 ```
 
 ### Test Breakdown
 ```
-Protocol Core:       11 tests (25%)
-Frame Parsing:       13 tests (30%)
-Sequence:             3 tests (7%)
-Multiplexer:          1 test  (2%)
-Error Handling:      16 tests (36%)
+Protocol Core:       11 tests (18%)
+Frame Parsing:       13 tests (22%)
+Sequence:             3 tests ( 5%)
+Multiplexer:          1 test  ( 2%)
+Error Handling:      16 tests (27%)
+Bus Framing:         13 tests (21%)
+BT H4 Validation:     3 tests ( 5%)
                   ─────────────
-Total:               44 tests (100%)
+Total:               60 tests (100%)
 ```
 
 ### Assertions per Suite
 ```
-Protocol Core:      ~25 assertions
-Frame Parsing:      ~35 assertions
-Sequence:           ~20 assertions
-Error Handling:     ~25 assertions
-                  ──────────────
-Total:             ~105 assertions
+Protocol Core:       36 assertions
+Frame Parsing:       16 assertions
+Sequence:             4 assertions
+Multiplexer:         17 assertions
+Error Handling:      17 assertions
+Bus Framing:         55 assertions
+BT H4 Validation:    10 assertions
+                  ─────────────
+Total:              155 assertions
 ```
 
 ---
 
 ## Supported Boards
 
-- ✅ **qemu_cortex_m3** (default)
-- ✅ **Other QEMU boards** (if Zephyr configured for them)
+- ✅ **native_sim/native/64** (default via `run_tests.sh`; runs on the host, no QEMU or 32-bit multilib needed)
+- ✅ **QEMU boards** (e.g. `qemu_cortex_m3`, if Zephyr is configured for them)
 - ✅ **Hardware boards** (nrf7002dk, nrf52840dk, etc.)
 
-Note: Tests only use Zephyr core APIs, no hardware drivers needed.
+Note: Tests only use Zephyr core APIs and pure protocol functions, no hardware drivers needed.
 
 ---
 
@@ -288,31 +315,21 @@ export ZEPHYR_TOOLCHAIN_VARIANT=zephyr
 
 ### Successful Run
 ```
-Test project /path/to/tests/build
-    Start  1: zephyr_1
-1/1 Test  #1: zephyr_1 .......................   Passed    0.XX sec
+SUITE PASS - 100.00% [protocol_core]: pass = 11, fail = 0, skip = 0, total = 11 duration = 0.000 seconds
+SUITE PASS - 100.00% [frame_parsing]: pass = 13, fail = 0, skip = 0, total = 13 duration = 0.000 seconds
+SUITE PASS - 100.00% [sequence_numbers]: pass = 3, fail = 0, skip = 0, total = 3 duration = 0.000 seconds
+SUITE PASS - 100.00% [multiplexer_link_protocol]: pass = 1, fail = 0, skip = 0, total = 1 duration = 0.000 seconds
+SUITE PASS - 100.00% [error_handling]: pass = 16, fail = 0, skip = 0, total = 16 duration = 0.000 seconds
+SUITE PASS - 100.00% [bus_framing]: pass = 13, fail = 0, skip = 0, total = 13 duration = 0.000 seconds
+SUITE PASS - 100.00% [bt_h4_validate]: pass = 3, fail = 0, skip = 0, total = 3 duration = 0.000 seconds
 
-100% tests passed, 0 tests failed out of 1
-
-Test project time =   0.XX sec
+PROJECT EXECUTION SUCCESSFUL
 ```
 
-### Verbose Output (with `-V`)
-```
-Test project /path/to/tests/build
-Verbose on
-    Start  1: zephyr_1
-1/1 Test  #1: zephyr_1 ........................
-Output:
-  test_protocol_version ✓
-  test_max_payload_length ✓
-  test_sequence_number_max ✓
-  ... (40 more tests)
-  test_error_all_types ✓
-
-                    Passed    0.XX sec
-
-100% tests passed, 0 tests failed out of 1
+### Filtering Output
+```bash
+# Suite summary only
+./build/tests/zephyr/zephyr.exe | grep SUITE
 ```
 
 ---
@@ -321,7 +338,7 @@ Output:
 
 | Issue | Cause | Solution |
 |---|---|---|
-| "serial/serial.h not found" | Wrong directory | `cd zephyr/tests` |
+| "serial/serial.h not found" | Wrong directory | Build from `embedded80211/tests` (`./run_tests.sh`) |
 | "zephyr not found" | Missing env | Set `ZEPHYR_BASE` |
 | "cmake not found" | NCS not in PATH | Use full paths in scripts |
 | Tests fail | Protocol change | Check [AGENTS.md](../AGENTS.md) |
@@ -344,17 +361,26 @@ After running tests successfully:
 
 ## Test Case IDs Reference
 
-### Protocol Core (8 tests)
+### Protocol Core (11 tests)
 PRO-001 through PRO-011
 
 ### Frame Parsing (13 tests)
 FRM-001 through FRM-013
 
-### Sequence Numbers (11 tests)
-SEQ-001 through SEQ-011
+### Sequence Numbers (3 tests)
+SEQ-001 through SEQ-003
 
 ### Error Handling (16 tests)
 ERR-001 through ERR-016
+
+### Multiplexer Link Protocol (1 test)
+MUX-001
+
+### Bus Framing (13 tests)
+BF-001 through BF-013
+
+### BT H4 Validation (3 tests)
+H4V-001 through H4V-003
 
 Full details → [TEST_REFERENCE.md](TEST_REFERENCE.md)
 
@@ -362,11 +388,11 @@ Full details → [TEST_REFERENCE.md](TEST_REFERENCE.md)
 
 ## Version Information
 
-- **Test Suite Version:** 1.0
+- **Test Suite Version:** 1.1
 - **Protocol Version Tested:** 1
 - **AGENTS.md Version:** Current (as of project start)
 - **Zephyr Version:** 4.4.2 (NCS v3.4.3)
-- **Last Updated:** May 11, 2026
+- **Last Updated:** December 10, 2026
 
 ---
 
@@ -396,11 +422,11 @@ Tests follow the same license as the main project (see parent LICENSE file).
 - **Full Docs:** [README.md](README.md)
 - **Test Reference:** [TEST_REFERENCE.md](TEST_REFERENCE.md)
 - **Protocol Spec:** [../AGENTS.md](../AGENTS.md)
-- **Protocol Implementation:** [../src/serial/serial.h](../src/serial/serial.h)
+- **Protocol Implementation:** [../zephyr/include/embedded80211/serial.h](../zephyr/include/embedded80211/serial.h)
 
 ---
 
-**Last Updated:** May 11, 2026
+**Last Updated:** December 10, 2026
 **Status:** ✅ Ready for use
-**Test Count:** 44 tests
+**Test Count:** 60 tests (7 suites)
 **Expected Runtime:** <1 second

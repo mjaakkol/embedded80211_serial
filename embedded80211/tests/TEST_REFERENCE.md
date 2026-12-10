@@ -71,24 +71,61 @@ Complete list of current test cases in the protocol test suite.
 | ERR-015 | `test_error_preserves_type` | Error doesn't corrupt type | Type field intact |
 | ERR-016 | `test_error_all_types` | All types support errors | 5+ types tested |
 
+## Bus Framing Tests (bus_framing_test.c)
+
+Host-side link-protocol framing primitives in `<embedded80211/bus.h>` (pure header encode/decode, sequence-wrap, TX/RX validation; mirrors the cli_test MockPort unit tests):
+
+| Test ID | Test Name | Purpose | Assertions |
+|---------|-----------|---------|-----------|
+| BF-001 | `test_header_roundtrip` | Header encode→decode round-trip; exact wire bit layout | All 7 fields + 4 wire bytes (BE length) |
+| BF-002 | `test_header_minimal` | All-zero header encodes to type-only byte 0 | `wire[0]=0x01`, rest zero |
+| BF-003 | `test_seq_wrap` | `bus_seq_next` wrap 15→0; full 16-step cycle | 0→1, 7→8, 14→15, 15→0 |
+| BF-004 | `test_ack_encoding` | ACK frame: length 0, echoed seq, error in header | HCI type, host bit, seq echo |
+| BF-005 | `test_protocol_info_layout` | PROTOCOL_INFO response `[version, mask_lo, mask_hi, next_seq]` | LE mask, len=4 header |
+| BF-006 | `test_tx_length_zero_rejection` | `bus_validate_tx`: length 0 only legal for PROTOCOL_INFO | -EINVAL / 0 cases |
+| BF-007 | `test_tx_oversize` | `bus_validate_tx`: 4097 bytes → -EMSGSIZE | boundary |
+| BF-008 | `test_rx_reserved_rejection` | `bus_validate_rx`: reserved bits must be zero | -EINVAL when set |
+| BF-009 | `test_rx_unknown_type` | `bus_validate_rx`: unknown type rejected | -EINVAL; highest known type ok |
+| BF-010 | `test_rx_oversize` | `bus_validate_rx`: >4096 → -EMSGSIZE | boundary |
+| BF-011 | `test_host_device_header_agreement` | Host-encoded frame accepted by device-side validator | round-trip + validate |
+| BF-012 | `test_crc_bit_roundtrip` | CRC bit = byte1 bit 0; reserved 1..3 stay clear; seq unaffected | round-trip |
+| BF-013 | `test_frame_crc_check_value` | CRC32C check value for "123456789" = 0xE3069283 | matches Zephyr `crc32_c()` and Rust `crc32c` |
+
+## BT H4 Validation Tests (bt_h4_validate_test.c)
+
+Device-side H4 packet validator (`device/bt_h4_validate.c`) — regression cover for the ACL off-by-one (standard H4 is `5 + dlen`; the pre-fix firmware required `6 + dlen` and rejected every standard ACL packet emitted by the Linux host assembler and kernel `hci_uart`):
+
+| Test ID | Test Name | Purpose | Assertions |
+|---------|-----------|---------|-----------|
+| H4V-001 | `test_cmd` | CMD packets: length must equal `4 + plen`; truncated, over-long, and short-header packets rejected | 4 cases |
+| H4V-002 | `test_acl_standard_length` | ACL packets: standard H4 `5 + dlen` accepted; ±1 byte, short header, and dlen=0xFFFF rejected | 5 cases (regression) |
+| H4V-003 | `test_unsupported_types` | Only CMD and ACL accepted on the host→device path; SCO/EVT/ISO/unknown rejected | types 0x00–0x06 |
+
 ## Test Summary
 
-- Total Tests: 44
-- Test Suites: 5
+- Total Tests: 60
+- Test Suites: 7
 - Coverage Areas:
   - Protocol constants and structures
   - Frame construction and parsing
   - Sequence number behavior
   - Multiplexer routed send path
   - Error handling and validation
+  - Bus framing wire format and CRC (host-side primitives)
+  - H4 HCI packet validation (device-side)
 
 ## Running the Suite
 
 ```bash
-export ZEPHYR_BASE=/home/mikko/ncs/v3.4.3/zephyr
-export ZEPHYR_SDK_INSTALL_DIR=/home/mikko/ncs/toolchains/197d1ad490/opt/zephyr-sdk
-export ZEPHYR_TOOLCHAIN_VARIANT=zephyr
+# From the repo root — builds for native_sim/native/64 and runs the suite
+embedded80211/tests/run_tests.sh
+```
 
-west build -p always -b qemu_cortex_m3 .
+Manual equivalent (no QEMU or 32-bit multilib needed):
+
+```bash
+source /path/to/ncs/env.sh
+cd embedded80211/tests
+west build -p always -d build -b native_sim/native/64 .
 cd build/tests && west build -t run
 ```
