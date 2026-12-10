@@ -7,16 +7,16 @@ and run **on the Pi only**, never on the development machine.
 ## Resume block
 
 ```text
-Project SHA / branch / dirty files: master; M6 recovery + diagnostics (704b7f4 scenarios/counters/fixes, 5f71018 teardown disconnect) atop M4 tail regulatory + join-path fix (0e87aa7) atop M5 (46ed529 simdev, 3c3092c SDIO model + selftest, 7f44edd SPI model, 045b307 suite extension) atop M4 (de97a0e ESS fix, 479c624 join, d353a18 data, 77891db power-save) atop M3 (479ee2f); tree clean post-commit (.scratch session handoff untracked)
-Current milestone / next unchecked acceptance criterion: M0-M6 DONE (M6 recovery + diagnostics hardware-verified; ADR 0015 — selftest all PASS 11x2 backends, stats node live, unplug/replug during TX and scan clean with zero new WARNs, four clean reload cycles). M4 REMAINING (design-gated): WPA2-PSK (ADR 0014 proposed — needs A/B/C decision), HCI (optional). M2-UART BLOCKED (J-Link physical access — user). Suspend/resume deferred (user go-ahead).
+Project SHA / branch / dirty files: master; WPA2-PSK PMK offload (ca44423 host path + NCS supp_api PSK patch) atop M6 recovery + diagnostics (704b7f4 scenarios/counters/fixes, 5f71018 teardown disconnect) atop M4 tail regulatory + join-path fix (0e87aa7) atop M5 (46ed529 simdev, 3c3092c SDIO model + selftest, 7f44edd SPI model, 045b307 suite extension) atop M4 (de97a0e ESS fix, 479c624 join, d353a18 data, 77891db power-save) atop M3 (479ee2f); tree clean post-commit (.scratch session handoff untracked)
+Current milestone / next unchecked acceptance criterion: M0-M6 DONE. M4 REMAINING: HCI coexistence (in scope per goal §4; type-3 H4). WPA2-PSK DONE (ADR 0014 accepted — PMK 4-way offload hardware-verified 2026-12-09; requires NCS supp_api patch nrf7002dk/patches/supp_api-psk-pmk.patch, re-apply after west update). M2-UART: J-Link flash path proven (dev-machine JLinkExe SN 000852000646 → board) — deferred milestone, unblocked. Suspend/resume deferred (user go-ahead).
 Pi model / uname -r / header package / module vermagic: Raspberry Pi 4 Model B Rev 1.4 (8 GB, Debian 13 trixie) / 6.18.65+rpt-rpi-v8 / linux-headers-6.18.65-1+rpt1 / e80211.ko vermagic = "6.18.65+rpt-rpi-v8 SMP preempt mod_unload modversions aarch64"
-Peer board / firmware SHA or image ID / NCS version / route profile: nRF7002 DK / build-notfm (no TF-M) from b26bf3eca4 source / NCS v3.4.3 + Zephyr 4.4.2 / USB CDC ACM profile; board NOW bound to native e80211_usb (was stock cdc_acm /dev/ttyACM0)
+Peer board / firmware SHA or image ID / NCS version / route profile: nRF7002 DK / build-notfm (no TF-M) + NCS supp_api PSK patch (nrf7002dk/patches/supp_api-psk-pmk.patch), reflashed 2026-12-09 via JLinkExe (standalone J-Link SN 000852000646; app-core image only, net-core ipc_radio unchanged) / NCS v3.4.3 + Zephyr 4.4.2 / USB CDC ACM profile; board bound to native e80211_usb
 Transport / physical identity / peer ifindex / negotiated mask: native USB CDC ACM (e80211_usb, ctrl intf 1-1.1:1.0 + data 1-1.1:1.1) / peer ifindex 1 (wlan0, MTU 1500, mac 62:34:56:78:9a:bc) / mask 0x019F
 Last working wire fixture / source symbol / regeneration command: native USB gates (dmesg): proto-version v1.2; enum wlan0 idx1 type1 mtu1500 mac 62:34:56:78:9a:bc; wifi-version present=1 0.0.0; PI query 17 00 00 00 -> 27 00 00 04 01 9f 01 NN; CRC32C "123456789"=0xE3069283
 Linux files changed / peer handler and proto variant: linux/ = Kbuild, Makefile, core.c, e80211_{types,crc,link,stream,pb,proto,bus,mock,usb,cfg80211}.{h,c}, e80211_transport.h, tests/; peer device/{wifi_mgmt_proxy,net_if_mgmt_proxy,multiplexer}.c
 Last command / observed result / hardware or simulation / log path: M6 hardware recovery — authorized-toggle unplug during TX and during an active scan: clean detach, reclaim from cdc_acm (unbind + bind e80211_usb), rejoin COMPLETED, fresh scan 35 BSS, zero new kernel WARNs; model selftest all PASS (11 scenarios x 2 backends); /sys/kernel/debug/e80211_stats counters track live traffic / hardware (real nRF7002 DK, native USB) + Pi / this session
-Blocker and exact evidence that would resolve it: WPA2-PSK gated on ADR 0014 decision (A: firmware accepts PMK association / B: provisioning path / C: keep -EOPNOTSUPP). M2 UART-profile firmware needs a J-Link reflash (J-Link on dev machine SN 852000646; board at the Pi) — physical access, user decision. System suspend/resume on the live Pi deferred (remote-access risk — user go-ahead). GET_WIFI_VERSION (id 7) returns present=1 but 0.0.0 — recorded missing primitive, not a host blocker.
-Next command and expected output: clean-checkout reproducible build verification (git archive HEAD -> Pi -> W=1 build + userspace suites + selftest). Then WPA2-PSK after the ADR 0014 decision; HCI optional; UART parity deferred to J-Link access.
+Blocker and exact evidence that would resolve it: none open for WPA2 — hardware-verified (see M4-tail WPA2 section). M2-UART-profile reflash now possible (dev-machine JLinkExe → board, SN 000852000646; proven 2026-12-09 with the WPA2 patch flash). System suspend/resume on the live Pi deferred (remote-access risk — user go-ahead). GET_WIFI_VERSION (id 7) returns present=1 but 0.0.0 — recorded missing primitive, not a host blocker.
+Next command and expected output: HCI coexistence per goal §4 (type-3 H4; test Read Local Version during a Wi-Fi scan; firmware ACL length check needs its own interop test before claiming ACL traffic). Then closeout: final verification battery + resume sync.
 ```
 
 ## M0 evidence (2026-12-09)
@@ -293,7 +293,40 @@ nRF7002 DK (native USB); Pi RPi4 8 GB, `6.18.65+rpt-rpi-v8`.
   driver = `rmmod e80211`, then `echo 1-1.1:1.0 >
   /sys/bus/usb/drivers/cdc_acm/bind` (or re-enumerate). Per-transport
   status: USB hardware-verified (M2/M3/M4/M6); SDIO + SPI model-verified
-  (M5, identical suite); UART blocked on J-Link reflash (user).
+  (M5, identical suite); UART parity deferred — J-Link flash path proven
+  2026-12-09 (dev-machine JLinkExe reaches the board).
 - **Deferred (flagged, not blocked)**: system suspend/resume on the live
-  Pi (remote-access risk — needs user go-ahead); physical J-Link UART
-  parity (board at the Pi, J-Link on the dev machine).
+  Pi (remote-access risk — needs user go-ahead); UART parity (flash path
+  proven 2026-12-09 — dev-machine JLinkExe SN 000852000646 reaches the
+  board; needs a UART-profile firmware build + reflash when prioritized).
+
+## M4 tail: WPA2-PSK PMK offload verified (2026-12-09)
+
+ADR 0014 **accepted** — option A: host wpa_supplicant derives the PMK,
+kernel carries it in CONNECT (`NL80211_ATTR_PMK`), driver hex-encodes it
+into `WifiConnectRequest.psk`, firmware wpa_supplicant consumes it as a
+precomputed PMK and runs the 4-way. Commit ca44423.
+
+| Test (nRF7002 DK + Pi, hostapd WPA2-PSK/CCMP lab AP) | Result |
+|---|---|
+| WPA2 join | `wpa_state=COMPLETED`, BSSID readback, DHCP lease; ~1.3 s |
+| Wrong key | AP `AP-STA-POSSIBLE-PSK-MISMATCH`; `ConnectResultEvent status=1`; wpa fails clean + rescans; 0 WARNs; no split-brain |
+| Good-key reconnect after wrong-key cycle | COMPLETED + DHCP |
+| Open-join regression | COMPLETED + DHCP |
+| Regulatory readback | warm reload OK (US, 42 entries); first readback after reflash `-22` (cold-boot race) → default-regdomain fallback, by design |
+
+- **Firmware prerequisite**: NCS `supp_api.c` PSK quoting patch
+  (`nrf7002dk/patches/supp_api-psk-pmk.patch`) — stock glue quotes the
+  PSK, wpa parses it as a passphrase (max 63) and the glue silently
+  returns success with no network configured. Re-apply after `west update`.
+- **Host prerequisites**: wiphy advertises CCMP + PSK AKM +
+  `NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK`; scan fabricates a minimal
+  RSN element + privacy capability bit for secured BSSes (without them
+  host wpa never matches/selects the network).
+- Debian wpa_supplicant 2.10 carries the PSK offload sender (verified:
+  `.connect privacy=1 pmk=32`).
+- Throwaway WPA2 credentials (48-hex-char PSK generated on the Pi)
+  shredded after verification; lab restored to the open AP.
+- Known firmware semantic: on wrong key a transient `status=0` fires at
+  association (NCS iface-COMPLETED before the 4-way fails); self-corrects
+  via the failure event.
