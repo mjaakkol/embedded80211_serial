@@ -65,3 +65,37 @@ are settled.
   test; the only assertion testable today is ADR 0006 compliance (cipher
   suites advertised as capability, `-EOPNOTSUPP` on privacy), which this ADR
   does not replace.
+
+## Investigation addendum (2026-12-09)
+
+Source investigation of the option-A gate (NCS v3.4.3 + the live proxy):
+
+- `wifi_mgmt_proxy.c::handle_connect_request` passes `WifiConnectRequest.psk`
+  **verbatim** into `wifi_connect_req_params.psk` (bounds checks only) for
+  the PSK/WPA_PSK/PSK_SHA256 security types.
+- Zephyr `wifi_mgmt.c` forwards the params verbatim to the driver connect
+  op; `wifi_connect_req_params.psk_length` is documented "Min 8 -
+  **Max 64**" — a 64-char hex PMK fits, a passphrase cannot (max 63). The
+  API contract accommodates a hex PMK.
+- The device runs a **real wpa_supplicant** (NCS
+  `modules/lib/hostap/wpa_supplicant` + `wifi_nm` integration; the proxy
+  requires `wifi_nm_register_mgd_type_iface` registration for `.connect`
+  to exist). Upstream wpa_supplicant treats a 64-hex-char `psk` as a
+  precomputed PMK and skips PBKDF2 — standard, documented behavior.
+- No alternative PMK injection point exists: the UMAC firmware interface
+  (`host_rpu_umac_if.h`) carries only the PMKID cache count, no PMK input.
+
+**Revised assessment of A**: it likely needs **no schema extension, no
+firmware change, no reflash** — the original A text assumed a new PMK
+field, but the hex-PMK convention rides the existing `psk` field: the host
+hex-encodes the 32-byte PMK from `sme->crypto.psk` into
+`WifiConnectRequest.psk`, and the device-side wpa_supplicant consumes it as
+a PMK. Still open: (1) the exact nrf71-driver → wpa_supplicant `wpa_ssid`
+glue (string pass-through likely, not source-verified), (2) the hardware
+PoC per goal §4 (WPA2 AP + real supplicant join + wrong-key failure) —
+needs a secured test AP and transient test credentials (never committed).
+
+The gate is therefore *partially* resolved: the mechanism exists in the
+stack; what remains is verification, not design. The A/B/C choice still
+awaits the user; under A the next step is the PoC, and field-mapping
+guessing stays prohibited until the PoC passes.
