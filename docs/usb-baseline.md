@@ -76,6 +76,11 @@ Run: `echo "" | JLinkExe -SelectEmuBySN 000852000646 -CommandFile <file>`
 
 Success looks like: `Flash download: Bank 2 @ 0x00000000 … Program & Verify … O.K.`
 
+> **Two-core RCP builds:** this baseline is the single-core echo app. The
+> multi-core RCP image (`build-notfm`: app + network cores) must be flashed as
+> a **matched pair** — never one core alone — see
+> [`nrf7002dk/AGENTS.md`](../nrf7002dk/AGENTS.md).
+
 ### 5. Validation
 
 After flash the board re-enumerates as `2fe3:0001` "My Zephyr CDC-ACM Device".

@@ -46,3 +46,45 @@ Shared product and wire-protocol requirements are in
   concurrent RX/TX behavior.
 - Record the board, toolchain, and tests used when hardware validation is
   unavailable.
+
+## Flashing: two-core matched pair
+
+The nRF7002 DK runs a two-core sysbuild; both cores must be flashed together
+and kept in sync:
+
+| Core | Flash address | Flash tool |
+|---|---|---|
+| Application (`cpuapp`) | `0x00000000` | JLinkExe (`NRF5340_XXAA_APP`) or nrfutil |
+| Network (`cpunet`; ipc_radio/SDC) | `0x01000000` | **nrfutil only** |
+
+**Hard rule: always flash BOTH cores as a matched pair.** Flashing one core
+alone leaves the pair out of sync; a stale network core has made the BLE radio
+accept advertising commands (status 0) while transmitting nothing.
+
+Application core — JLinkExe (see [`docs/usb-baseline.md`](../docs/usb-baseline.md)
+and [`docs/troubleshooting/nrf5340-board-recovery.md`](../docs/troubleshooting/nrf5340-board-recovery.md);
+never `r` between `connect` and `loadfile`) or:
+
+```sh
+nrfutil device program --firmware nrf7002dk/build-notfm/nrf7002dk/zephyr/zephyr.hex \
+  --serial-number 852000646 --traits jlink --core application
+```
+
+Network core — JLinkExe **cannot** write `0x01000000`; use nrfutil:
+
+```sh
+export NRF_JLINK_DLL_PATH=/home/mikko/local/jlink/JLink_Linux_V982_x86_64/libjlinkarm.so
+nrfutil device program --firmware nrf7002dk/build-notfm/ipc_radio/zephyr/zephyr.hex \
+  --serial-number 852000646 --traits jlink --core network
+```
+
+`--core` values are lowercase (`application` / `network`); the J-Link serial is
+`852000646` (no leading zeros).
+
+Do **not** flash a merged image through one core. `mergehex.py`
+(`$ZEPHYR_BASE/scripts/build/mergehex.py -o merged.hex <app.hex> <net.hex>`)
+can combine the two images, but nrfutil rejects the network-core address range
+and its `erase_all` bricks the application core. Flash each core separately;
+for a locked/bricked board see
+[`docs/troubleshooting/nrf5340-board-recovery.md`](../docs/troubleshooting/nrf5340-board-recovery.md).
+
