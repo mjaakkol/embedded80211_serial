@@ -68,6 +68,7 @@ zephyr_library_sources_ifdef(CONFIG_SERIAL_PROXY_WIFI_MGMT device/wifi_mgmt_prox
 zephyr_library_sources_ifdef(CONFIG_SERIAL_PROXY_WIFI_DATA device/wifi_data.c)
 zephyr_library_sources_ifdef(CONFIG_SERIAL_PROXY_NET_IF_MGMT device/net_if_mgmt_proxy.c)
 zephyr_library_sources_ifdef(CONFIG_SERIAL_PROXY_BT device/bt_proxy.c)
+zephyr_library_sources_ifdef(CONFIG_SERIAL_PROXY_BT device/bt_h4_validate.c)
 zephyr_library_sources_ifdef(CONFIG_SERIAL_PROXY_OT device/ot_proxy.c)
 zephyr_library_sources_ifdef(CONFIG_SERIAL_PROXY_VSERIAL device/vserial.c)
 

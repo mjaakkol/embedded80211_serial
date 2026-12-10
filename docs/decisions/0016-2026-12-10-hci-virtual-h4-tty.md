@@ -55,6 +55,16 @@ RTT); per goal §4 the length check gets its own interop test before any
 ACL claim, so the firmware is left unmodified and the finding recorded
 here. CMD/event paths are unaffected and verified.
 
+**Update (2026-12-10, later session)**: the off-by-one is fixed in
+source. The length check moved to a pure module,
+`device/bt_h4_validate.{h,c}` (standard H4: CMD `4 + plen`, ACL
+`5 + dlen`; byte-wise LE reads), consumed by `bt_proxy.c` and covered
+by `tests/bt_h4_validate_test.c` (native_sim, 3/3 PASS) — including
+the exact standard-ACL regression case. A host-side cross-check
+confirms the Linux assembler's emitted ACL/CMD packets validate. The
+hardware interop test goal §4 requires (BT peer + J-Link RTT logs) is
+still pending, so ACL data traffic remains **not claimed**.
+
 **Teardown semantics**: an open tty pins the module (owner refcount), so
 `rmmod` refuses cleanly while `hciattach`/N_HCI holds the tty — correct
 kernel behaviour, not a leak. Detach with `TIOCSETD` → N_TTY (6.18 takes
@@ -79,5 +89,9 @@ the ldisc number as a pointer argument), close the holder, then unload.
 - The ACL caveat is a firmware follow-up: fix `bt_proxy` host-ACL
   validation to standard H4 (`5 + dlen`) and prove it with a peer-side
   interop test before claiming ACL data traffic.
+- ACL follow-up (2026-12-10): `bt_proxy` host-ACL validation fixed to
+  standard H4 (`5 + dlen`) via the pure `bt_h4_validate` module +
+  regression tests; firmware builds; hardware interop proof (BT peer +
+  RTT) outstanding — ACL claim still withheld until then.
 - The MVP is single-instance (one board); a second registration fails
   -EBUSY.

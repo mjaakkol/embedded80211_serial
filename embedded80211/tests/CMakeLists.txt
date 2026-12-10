@@ -4,12 +4,14 @@ project(cfg80211_serial_tests)
 
 target_sources(app PRIVATE
     ../zephyr/device/multiplexer.c
+    ../zephyr/device/bt_h4_validate.c
     protocol_test.c
     frame_parser_test.c
     sequence_number_test.c
     error_handling_test.c
     multiplexer_link_protocol_test.c
     bus_framing_test.c
+    bt_h4_validate_test.c
 )
 
 target_include_directories(app PRIVATE

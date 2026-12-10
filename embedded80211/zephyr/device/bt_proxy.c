@@ -21,7 +21,6 @@
  */
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
-#include <zephyr/sys/byteorder.h>
 
 #include <zephyr/bluetooth/buf.h>
 #include <zephyr/bluetooth/hci_raw.h>
@@ -29,15 +28,9 @@
 
 #include <embedded80211/multiplexer.h>
 #include <embedded80211/serial.h>
+#include "bt_h4_validate.h"
 
 LOG_MODULE_REGISTER(bt_proxy, LOG_LEVEL_INF);
-
-/* H:4 packet types (subset of the Zephyr HCI H4 definitions). */
-#define BT_HCI_H4_CMD 0x01 /* HCI Command packet */
-#define BT_HCI_H4_ACL 0x02 /* HCI ACL Data packet */
-#define BT_HCI_H4_SCO 0x03 /* HCI Synchronous Data packet */
-#define BT_HCI_H4_EVT 0x04 /* HCI Event packet */
-#define BT_HCI_H4_ISO 0x05 /* HCI ISO Data packet */
 
 /*
  * Accumulation buffer for incoming HCI frames from the serial link.
@@ -125,31 +118,6 @@ void bt_proxy_commit_data(size_t len)
 }
 
 /**
- * @brief Validate the accumulated H:4 packet.
- *
- * @return 0 if the packet is well formed, -EINVAL otherwise.
- */
-static int hci_packet_validate(uint8_t h4_type, size_t len)
-{
-	switch (h4_type) {
-	case BT_HCI_H4_CMD: {
-		/* opcode (2) + param_len (1) + params */
-		size_t param_len = hci_rx_buffer[3];
-
-		return (len == 4U + param_len) ? 0 : -EINVAL;
-	}
-	case BT_HCI_H4_ACL: {
-		/* addr (2) + len (2) + pb/flags (1) + payload */
-		uint16_t payload_len = sys_le16_to_cpu(*(const uint16_t *)&hci_rx_buffer[3]);
-
-		return (len == 6U + payload_len) ? 0 : -EINVAL;
-	}
-	default:
-		return -ENOTSUP;
-	}
-}
-
-/**
  * @brief Complete HCI message received - send to the Bluetooth controller.
  *
  * Called by the serial layer when a complete HCI frame (raw H:4 packet)
@@ -168,7 +136,7 @@ void bt_proxy_message_complete(size_t len)
 
 	LOG_DBG("Received HCI frame: H4=0x%02x len=%zu", h4_type, len);
 
-	int err = hci_packet_validate(h4_type, len);
+	int err = bt_h4_validate(hci_rx_buffer, len);
 	if (err != 0) {
 		LOG_WRN("Malformed HCI packet (H4=0x%02x len=%zu): %d",
 			h4_type, len, err);
@@ -179,10 +147,10 @@ void bt_proxy_message_complete(size_t len)
 	enum bt_buf_type buf_type;
 
 	switch (h4_type) {
-	case BT_HCI_H4_CMD:
+	case BT_H4_CMD:
 		buf_type = BT_BUF_CMD;
 		break;
-	case BT_HCI_H4_ACL:
+	case BT_H4_ACL:
 		buf_type = BT_BUF_ACL_OUT;
 		break;
 	default:
