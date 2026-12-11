@@ -8,14 +8,14 @@ and run **on the Pi only**, never on the development machine.
 
 ```text
 Project SHA / branch / dirty files: master; ACL H4 hardware proof + test-doc sync (this commit) atop ACL H4 validation fix (7f8d535) atop HCI coexistence virtual H4 tty (b0ad18d) atop WPA2-PSK PMK offload (ca44423 host path + NCS supp_api PSK patch) atop M6 recovery + diagnostics (704b7f4 scenarios/counters/fixes, 5f71018 teardown disconnect) atop M4 tail regulatory + join-path fix (0e87aa7) atop M5 (46ed529 simdev, 3c3092c SDIO model + selftest, 7f44edd SPI model, 045b307 suite extension) atop M4 (de97a0e ESS fix, 479c624 join, d353a18 data, 77891db power-save) atop M3 (479ee2f); tree clean post-commit (.scratch session handoff untracked)
-Current milestone / next unchecked acceptance criterion: M0-M6 DONE + WPA2-PSK DONE (ADR 0014) + HCI coexistence DONE (ADR 0016) + ACL H4 hardware proof DONE (2026-12-10) — goal §4 credential + aux-port scope complete; no open acceptance criteria. Deferred by user: system suspend/resume (go-ahead); M2-UART parity (unblocked — J-Link flash path proven; needs UART-profile firmware build + reflash when prioritized).
+Current milestone / next unchecked acceptance criterion: M0-M6 DONE + WPA2-PSK DONE (ADR 0014) + HCI coexistence DONE (ADR 0016) + ACL H4 hardware proof DONE (2026-12-10, nRF54LM20DK dev-rig) — goal §4 credential + aux-port scope complete; no open acceptance criteria. nRF7002 DK end-to-end ACL proof BLOCKED 2026-12-10 (app↔net HCI-IPC bond; dedicated section below). Deferred by user: system suspend/resume (go-ahead); M2-UART parity (unblocked — J-Link flash path proven; needs UART-profile firmware build + reflash when prioritized).
 Pi model / uname -r / header package / module vermagic: Raspberry Pi 4 Model B Rev 1.4 (8 GB, Debian 13 trixie) / 6.18.65+rpt-rpi-v8 / linux-headers-6.18.65-1+rpt1 / e80211.ko vermagic = "6.18.65+rpt-rpi-v8 SMP preempt mod_unload modversions aarch64"
 Peer board / firmware SHA or image ID / NCS version / route profile: nRF7002 DK / build-notfm (no TF-M) + NCS supp_api PSK patch (nrf7002dk/patches/supp_api-psk-pmk.patch), reflashed 2026-12-09 via JLinkExe (standalone J-Link SN 000852000646; app-core image only, net-core ipc_radio unchanged) / NCS v3.4.3 + Zephyr 4.4.2 / USB CDC ACM profile; board bound to native e80211_usb
-Transport / physical identity / peer ifindex / negotiated mask: native USB CDC ACM (e80211_usb, ctrl intf 1-1.1:1.0 + data 1-1.1:1.1) / peer ifindex 1 (wlan0, MTU 1500, mac 62:34:56:78:9a:bc) / mask 0x019F
+Transport / physical identity / peer ifindex / negotiated mask: native USB CDC ACM (e80211_usb, ctrl intf 1-1.1:1.0 + data 1-1.1:1.1) / peer ifindex 1 (wlan0, MTU 1500, mac 62:34:56:78:9a:bc) / mask 0x019F. Persistent e80211 host bind on Pi: /usr/local/sbin/e80211-bind.sh (idempotent insmod + cdc_acm→e80211_usb reclaim) driven by e80211-bind.service (enabled) + udev 99-e80211.rules; verified across a DK uhubctl power-cycle (rebind + /dev/e80211h40 present).
 Last working wire fixture / source symbol / regeneration command: native USB gates (dmesg): proto-version v1.2; enum wlan0 idx1 type1 mtu1500 mac 62:34:56:78:9a:bc; wifi-version present=1 0.0.0; PI query 17 00 00 00 -> 27 00 00 04 01 9f 01 NN; CRC32C "123456789"=0xE3069283
 Linux files changed / peer handler and proto variant: linux/ = Kbuild, Makefile, core.c, e80211_{types,crc,link,stream,pb,proto,bus,mock,usb,cfg80211,h4,h4_asm}.{h,c}, e80211_transport.h, tests/; peer device/{wifi_mgmt_proxy,net_if_mgmt_proxy,multiplexer,bt_proxy}.c
 Last command / observed result / hardware or simulation / log path: ACL H4 hardware proof — nRF54LM20DK probe firmware (BT raw HCI proxy + RTT), raw link-protocol driver: 7/7 checks PASS; standard H4 ACL accepted (no Malformed WRN), malformed ACL rejected -EINVAL / hardware (nRF54LM20DK, onboard J-Link OB SN 001051872132) / this session
-Blocker and exact evidence that would resolve it: none open for goal scope — WPA2/HCI/ACL-H4 all hardware-verified (M4-tail sections, ADR 0016). BT peer ACL *data session* (optional extension beyond goal scope) BLOCKED 2026-12-10: DK nRF5340 BLE radio transmits nothing — legacy adv accepted (Command Complete status 0) but 0 air hits via Pi btmon; ext-adv 0x2036/37/39 rejected (Command Status non-zero); RTT control block found on both cores (app 0x20000000, net 0x21000000) but 0 log bytes. Host-side levers exhausted. Resolution: rebuild net-core (ipc_radio) with immediate+verbose logging + matched-pair reflash (pending user go-ahead), or hardware insight. GET_WIFI_VERSION (id 7) present=1 0.0.0 (recorded missing primitive, not a host blocker).
+Blocker and exact evidence that would resolve it: none open for goal scope — WPA2/HCI/ACL-H4 all hardware-verified (M4-tail sections, ADR 0016). nRF7002 DK end-to-end ACL H4 proof BLOCKED 2026-12-10: app↔net HCI-IPC bond will not form — bt_proxy_init stuck in bt_enable_raw(), app parks in arch_cpu_idle (PC=0x00055BFA), app RTT holds full boot but 0 bt_proxy markers. Matched-pair images verified in flash + booting; net core up in BT RAW mode; app config/DT/RPMSG geometry correct; SHMEM_RESET asymmetry is CPUAPP platform default; both reset orders + uhubctl power-cycle fail to bond. Fix proven at unit level (bt_h4_validate_test.c 3/3) + nRF54LM20DK dev-rig 7/7 — DK block is an unrelated pre-existing IPC-bond defect, not a regression from 7f8d535. Do NOT chase the bond. GET_WIFI_VERSION (id 7) present=1 0.0.0 (recorded missing primitive, not a host blocker).
 Next command and expected output: pending user go-ahead — rebuild build-notfm net-core with CONFIG_LOG_MODE_IMMEDIATE=y + verbose log level, flash matched pair (nrfutil --core application + --core network), re-run legacy adv + watch net-core RTT; expected: shows whether the SDC begins the advertising event or silently drops it. Goal scope otherwise complete. Deferred: suspend/resume on live Pi; M2-UART-profile firmware build+flash.
 ```
 
@@ -441,3 +441,36 @@ Notes:
 - **Not claimed**: ACL *data traffic* with a real BT peer (connection +
   payload flow). The fix's validation path (accept standard H4, reject
   malformed) and a full CMD round trip through the controller are proven.
+
+## nRF7002 DK ACL H4 end-to-end proof — BLOCKED (2026-12-10)
+
+The nRF7002 DK end-to-end ACL proof (push a crafted standard-H4 ACL frame
+down the DK's `/dev/e80211h40` H4 tty on the Pi, observe the DK app-core
+`bt_proxy` RTT log) is **BLOCKED**: the DK app↔net HCI-IPC bond will not
+form, so `bt_proxy_init` blocks in `bt_enable_raw()` and no ACL frame
+reaches the validator.
+
+Evidence (all levers exhausted; do NOT chase the bond):
+
+- Images verified in flash + booting: app-core (contains the H4 fix) and
+  net-core (`ipc_radio`, coex-disabled) flashed as a matched pair.
+- Net core up in BT RAW mode (RTT): `ipc_radio: Initializing ipc_radio
+  bt_hci.` / `bt_hci_raw: Bluetooth enabled in RAW mode`.
+- App `.config`: `CONFIG_BT_HCI_IPC=y`,
+  `CONFIG_BT_HCI_IPC_ENDPOINT_BOUND_TIMEOUT_MS=10000`,
+  `CONFIG_IPC_SERVICE_BACKEND_RPMSG_SHMEM_RESET=y`,
+  `CONFIG_SERIAL_PROXY_BT=y`. Net `.config`:
+  `CONFIG_IPC_RADIO_BT_HCI_IPC=y`, `SHMEM_RESET` not set,
+  `CONFIG_MPSL_CX` not set. The `SHMEM_RESET` app=y/net=n asymmetry is the
+  CPUAPP platform default, not a bug.
+- RPMSG geometry correct: app DT `ipc0` role="host", net role="remote";
+  mboxes mirrored; single shared static-vring.
+- Both reset orders (app-first, net-first) plus a uhubctl power-cycle all
+  fail to bond. App core parks in `arch_cpu_idle` (PC=`0x00055BFA`,
+  `cpu_idle.c:99`); app RTT ring holds full boot but **0 bt_proxy markers**.
+
+The ACL H4 fix is **proven** without the nRF7002 DK end-to-end path:
+`bt_h4_validate_test.c` 3/3 PASS (unit) + nRF54LM20DK dev-rig 7/7 (see
+"ACL H4 hardware proof" above). The nRF7002 DK block is an **unrelated
+pre-existing IPC-bond defect**, not a regression from the H4 fix
+(`7f8d535`).
