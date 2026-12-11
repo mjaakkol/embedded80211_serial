@@ -14,3 +14,27 @@ not `iperf3`.
 | Timestamp | Board | TX (kbps) | RX (kbps) | Protocol / Status |
 |-----------|-------|-----------|-----------|-------------------|
 | 2026-12-08 15:30:00 PST | nrf7002dk | 54 | 395 | TCP - PASS |
+| 2026-12-11 15:40:54 PST | nrf54lm20dk | 283 | 939 | TCP - PASS |
+
+### Note: 2026-12-11 nrf54lm20dk run (manual, native-USB)
+
+Not from `run_e2e_wifi_perf.sh`. The nRF54LM20 DK attached over **native USB
+high-speed** to the Pi host (`rp4simless`, `e80211_usb`) and joined a **remote
+open AP** on the dev machine (`E80211-DK-TEST`, ch1 2412 MHz / 20 MHz, NM
+shared-mode 10.42.0.0/24); peer = dev machine (10.42.0.1). A same-host lab AP was
+rejected: the kernel hairpins local delivery via `lo`, never exercising the radio.
+
+- **Ping precheck**: 0% loss both ways (TX avg ~13-16 ms), `e80211_stats` counters
+  advanced, 0 retries/drops, power-save off.
+- **RX 939 kbps**: clean normal-mode iperf2 TCP (dev machine → board), sender 938
+  ≈ receiver 939.
+- **TX 283 kbps**: dev-machine firewalld `nm-shared` rejects unsolicited inbound
+  (only dhcp/dns/ssh, all privileged ports), so a normal-mode TX server was
+  unreachable without sudo. TX used iperf2 **reverse** mode (dev machine dials a
+  Pi-side server; `-R` flows data board → dev machine). Recorded value is the
+  **receiver-side delivered goodput (283 kbps, identical over 3 runs)**; the
+  sender-side push read 429-465 kbps but includes socket-buffered / in-flight data
+  not drained at reverse teardown (known iperf2 reverse artifact). Clean normal-mode
+  TX needs the dev-machine firewall opened (sudo).
+- TX below RX matches the platform asymmetry (Renode baseline TX=54 / RX=395).
+- First `nrf54lm20dk` entry — no prior runs for the >15% regression gate.
