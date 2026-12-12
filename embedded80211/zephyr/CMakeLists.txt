@@ -63,6 +63,9 @@ if(CONFIG_SERIAL_DEVICE_ROLE)
 # Core multiplexer
 zephyr_library_sources_ifdef(CONFIG_SERIAL_PROTOCOL_MULTIPLEXER device/multiplexer.c)
 
+# Datapath performance tracing (device role; no-op stubs when disabled)
+zephyr_library_sources_ifdef(CONFIG_EMBEDDED80211_DATAPATH_TRACE device/datapath_trace.c)
+
 # Technology proxies
 zephyr_library_sources_ifdef(CONFIG_SERIAL_PROXY_WIFI_MGMT device/wifi_mgmt_proxy.c)
 zephyr_library_sources_ifdef(CONFIG_SERIAL_PROXY_WIFI_DATA device/wifi_data.c)

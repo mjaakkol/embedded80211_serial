@@ -241,6 +241,29 @@ endif # SERIAL_PROTOCOL_MULTIPLEXER
 
 endmenu
 
+menu "Datapath tracing"
+
+config EMBEDDED80211_DATAPATH_TRACE
+	bool "Datapath performance tracing"
+	default n
+	help
+	  Collect per-stage counters, byte counts, and cycle timings on the
+	  device-side Wi-Fi data path (radio-to-host forwarding, link-protocol
+	  RX/TX, egress writes, ACKs) and log a summary to the console at a
+	  fixed interval. For performance analysis; off by default. When
+	  disabled, every instrumentation hook compiles to nothing.
+
+config EMBEDDED80211_DATAPATH_TRACE_INTERVAL_S
+	int "Datapath trace summary interval (seconds)"
+	default 5
+	range 1 3600
+	depends on EMBEDDED80211_DATAPATH_TRACE
+	help
+	  How often the accumulated datapath trace counters are logged and
+	  the window restarted.
+
+endmenu
+
 endif # SERIAL_DEVICE_ROLE
 
 endmenu

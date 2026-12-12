@@ -62,3 +62,35 @@ Same as [../nrf7002dk/README.md](../nrf7002dk/README.md): the stock NCS v3.4.2
 `cdc_acm_fifo_fill()` does not schedule the `tx_fifo_work` drain, so data written
 from a work context is never enqueued to the bulk IN endpoint. Re-apply the patch
 after any SDK upgrade / `west update`.
+
+## Datapath performance tracing
+
+This app enables `CONFIG_EMBEDDED80211_DATAPATH_TRACE` (5 s window). The
+co-processor logs a three-line summary of the Wi-Fi data path to the
+SEGGER RTT console (up channel 0) every window:
+
+- `rxf`: frames received from the radio RX socket, forwarded/dropped counts
+  (by filter reason), forwarded bytes, and the time spent handing each frame
+  to the multiplexer/CDC TX ring (includes host-drain backpressure).
+- `lrx`: bytes read from the host, link RX thread empty-FIFO sleeps, CRC /
+  sequence / buffer errors, per-traffic-type dispatch counts, and the time
+  from frame completion to the L2 submit (`dispatch`).
+- `ltx`: bytes written towards the host, ACK count + ACK write time, and the
+  raw egress write time; plus TX-to-radio packet alloc / L2 send failures.
+
+Cycle timings are per-window maxima and totals in microseconds. The
+instrumentation is Kconfig-gated module code
+(`../embedded80211/zephyr/device/datapath_trace.{h,c}`); with the option
+disabled every hook compiles to nothing. Set
+`CONFIG_EMBEDDED80211_DATAPATH_TRACE_INTERVAL_S` to change the window.
+
+Capturing: with no reader attached the RTT up-buffer is a skip-mode ring —
+once it fills, every write is skipped and the ring freezes, and the RAM
+section survives soft resets (a reboot does not clear it). During throughput
+runs the log volume (nRF Wi-Fi DBG plus `usbd_cdc_acm` resubmit warnings) can
+fill even the enlarged 128 KB ring. For reliable capture, read the counters
+straight from RAM instead: halt over J-Link and `mem32` the `dp_events`,
+`dp_type_counts`, `dp_regions`, and `dp_byte_counts` symbols from
+`build/nrf54lm20dk/zephyr/zephyr.elf` (addresses shift with each build);
+deltas across a run give exact totals, and each region's `max` field is
+per-window (the dump thread resets it).

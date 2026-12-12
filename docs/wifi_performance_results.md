@@ -15,6 +15,7 @@ not `iperf3`.
 |-----------|-------|-----------|-----------|-------------------|
 | 2026-12-08 15:30:00 PST | nrf7002dk | 54 | 395 | TCP - PASS |
 | 2026-12-11 15:40:54 PST | nrf54lm20dk | 283 | 939 | TCP - PASS |
+| 2026-12-12 10:09:50 PST | nrf54lm20dk | 291 | 939 | TCP - PASS |
 
 ### Note: 2026-12-11 nrf54lm20dk run (manual, native-USB)
 
@@ -38,3 +39,56 @@ rejected: the kernel hairpins local delivery via `lo`, never exercising the radi
   TX needs the dev-machine firewall opened (sudo).
 - TX below RX matches the platform asymmetry (Renode baseline TX=54 / RX=395).
 - First `nrf54lm20dk` entry — no prior runs for the >15% regression gate.
+
+### Note: 2026-12-12 nrf54lm20dk rerun (datapath trace instrumentation)
+
+Same topology as 2026-12-11: dev-machine open AP `E80211-DK-TEST` (ch1 2412 MHz,
+NM shared 10.42.0.0/24), board joined via `iw`, Pi `wlan1` static 10.42.0.216
+(the Pi has no DHCP client). Firmware under test adds Kconfig-gated datapath
+tracing (`CONFIG_EMBEDDED80211_DATAPATH_TRACE`, default n) and moves the
+console from UART to SEGGER RTT — RTT is cheaper than a 115200-baud UART, a
+confound in this build's favor. Log/RTT rings were enlarged after the first
+capture run overflowed them (`CONFIG_LOG_BUFFER_SIZE=16384`,
+`CONFIG_SEGGER_RTT_BUFFER_SIZE_UP=131072`).
+
+- **RX 939 kbps** receiver-side (sender 935): matches the baseline 939. A
+  first run right after join read 845 kbps; the recorded run repeated at
+  935/939.
+- **TX 291 kbps** (iperf2 reverse, receiver-side): baseline 283 (+2.8%).
+- Both within the >15% regression gate → PASS. `e80211_stats`: 0 retries,
+  0 drops across both runs.
+
+#### Trace findings
+
+RTT-ring capture proved unreliable (the skip-mode ring freezes once full with
+no reader attached, and the RAM section survives soft resets), so datapath
+counters were snapshotted directly from RAM over J-Link (`mem32` on the
+`dp_events`/`dp_regions`/`dp_byte_counts` symbols) immediately before and
+after each run:
+
+- **RX is bound by the device→host CDC egress.** `serial_data_tx` chunk writes
+  blocked on average 2.1 ms/chunk (n=1888; 4.0 s cumulative within the 11.6 s
+  run) — CDC TX-ring backpressure, i.e. the Pi-side USB drain rate (~122 KB/s
+  of frame bytes) is the ceiling. `serial_mux_send` averaged 4.2 ms/frame
+  (two chunks per frame). Host-side cross-check: `e80211_stats` tx_frames
+  +1581 = 944 data + 637 ACK frames; rx_frames +944 = device RXF_SENT count.
+- **TX is not device-bound.** Link-RX dispatch (host frame → L2 submit)
+  averaged 2.24 ms/frame (n=309, max 2.27 ms — flat), zero net_pkt alloc
+  failures, zero L2 send failures, and the serial RX thread slept only
+  133 ms within 12 s. The ~291 kbps ceiling sits in the air/nRF-Wi-Fi stage,
+  which is not instrumented.
+- **No device→host ACKs on the data path** (`LTX_ACK` = 0 in both runs): the
+  host marks data frames no-ack and ACKs device frames itself (tx_frames math
+  above). The earlier "ACK per frame doubles egress" assumption applies to
+  the host→device direction only.
+- The 189 ms average downlink ping latency observed before the runs is
+  consistent with queueing on the saturated egress ring, not device-side
+  stalls.
+- `usbd_cdc_acm` emitted a storm of "RX transfer already in progress"
+  warnings during runs (~46–78/s; redundant host→device RX resubmits). Benign
+  (no data loss) but it flooded the logs and overflowed the previous 64 KB RTT
+  ring and 2 KB log ring.
+
+Unrelated pre-existing issue observed on the Pi during USB rebind storms:
+`refcount_t: underflow; use-after-free` WARNING (`usb_free_urb` from
+`usb_rx_work_fn [e80211]`) — host-module bug, not addressed by this change.

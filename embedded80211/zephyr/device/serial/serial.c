@@ -10,6 +10,8 @@
 #include <embedded80211/serial.h>
 #include <embedded80211/multiplexer.h>
 
+#include "datapath_trace.h"
+
 LOG_MODULE_REGISTER(serial, LOG_LEVEL_INF);
 
 K_MUTEX_DEFINE(serial_tx_mutex);
@@ -81,13 +83,16 @@ int serial_data_tx(const struct device *dev, const uint8_t *data, size_t len)
     // the same time.
     size_t written = 0;
     int64_t start = k_uptime_get();
+    struct dp_region_cookie dp_cookie;
 
+    dp_region_begin(&dp_cookie);
     k_mutex_lock(&serial_tx_mutex, K_FOREVER);
     while (written < len) {
         int n = serial_poll_write(dev, data + written, (int)(len - written));
 
         if (n < 0) {
             k_mutex_unlock(&serial_tx_mutex);
+            dp_region_end(DP_R_LTX_WRITE, &dp_cookie);
             return n;
         }
 
@@ -108,11 +113,15 @@ int serial_data_tx(const struct device *dev, const uint8_t *data, size_t len)
                     "frame is truncated",
                     (unsigned int)written, (unsigned int)len,
                     SERIAL_TX_TIMEOUT_MS);
+            dp_region_end(DP_R_LTX_WRITE, &dp_cookie);
             return -ENOSPC;
         }
         k_busy_wait(10);
     }
     k_mutex_unlock(&serial_tx_mutex);
+
+    dp_count_bytes(DP_B_LTX, len);
+    dp_region_end(DP_R_LTX_WRITE, &dp_cookie);
 
     return 0;
 }
@@ -181,7 +190,9 @@ static void send_ack(struct serial_config *config, enum SerialType type,
         .length = sys_cpu_to_be16(0),
     };
     const uint8_t *wire = (const uint8_t *)&ack;
+    struct dp_region_cookie dp_cookie;
 
+    dp_region_begin(&dp_cookie);
     serial_data_tx(dev, wire, sizeof(ack));
     if (config->crc_enabled) {
         uint32_t crc = serial_frame_crc(wire, NULL, 0U);
@@ -192,6 +203,8 @@ static void send_ack(struct serial_config *config, enum SerialType type,
 
         serial_data_tx(dev, trailer, sizeof(trailer));
     }
+    dp_region_end(DP_R_LTX_ACK, &dp_cookie);
+    dp_count(DP_EV_LTX_ACK);
 }
 
 static uint16_t serial_get_supported_types_mask(void)
@@ -235,6 +248,11 @@ static int serial_poll_read(const struct device *dev, uint8_t *buf, int size)
         }
         count++;
     }
+
+    if (count > 0) {
+        dp_count_bytes(DP_B_LRX, (uint64_t)count);
+    }
+
     return count;
 }
 
@@ -309,6 +327,7 @@ static int serial_read_frame_body(struct serial_config *config)
             if (!callbacks->acquire_buffer(&data_buffer, buffer_size)) {
                 LOG_ERR("Buffer acquisition failed for type %d", frame_type);
                 dbg_buf_fail++;
+                dp_count(DP_EV_LRX_BUF_FAIL);
                 send_ack(config, frame_type, config->serial_header.sequence_number,
                          ERROR_TYPE_OUT_OF_BUFFERS);
                 /* Drain remaining bytes so the CDC-ACM RX ring buffer cannot
@@ -387,6 +406,7 @@ static void serial_dispatch_frame(struct serial_config *config)
                     frame_type, (unsigned int)length, (unsigned int)expected,
                     (unsigned int)actual);
             dbg_crc_mismatch++;
+            dp_count(DP_EV_LRX_CRC_ERR);
             /* Reject: the frame is corrupted. Signal it with LENGTH_TOO_LONG
              * (repurposed as the generic "frame not accepted" code) and echo
              * the expected sequence (unchanged) so the sender re-syncs and
@@ -415,6 +435,7 @@ static void serial_dispatch_frame(struct serial_config *config)
         callbacks->acquire_buffer == NULL || callbacks->commit_data == NULL ||
         callbacks->message_complete == NULL) {
         LOG_ERR("No callback for type %d, dropping", frame_type);
+        dp_count(DP_EV_LRX_BADTYPE);
         send_ack(config, frame_type, config->serial_header.sequence_number,
                  ERROR_TYPE_LENGTH_TOO_LONG); /* reuse: unrecognised handler */
         config->parsing_state = PARSING_STATE_TYPE;
@@ -430,6 +451,7 @@ static void serial_dispatch_frame(struct serial_config *config)
         LOG_ERR("Incorrect sequence number: expected %u, received %u",
                 config->rx_sequence_number, config->serial_header.sequence_number);
         dbg_seq_mismatch++;
+        dp_count(DP_EV_LRX_SEQ_ERR);
         send_ack(config, frame_type, config->rx_sequence_number,
                  ERROR_TYPE_INCORRECT_SEQUENCE_NUMBER);
         /* Reset expected sequence to 0 per AGENTS spec. */
@@ -437,7 +459,12 @@ static void serial_dispatch_frame(struct serial_config *config)
     } else {
         /* Sequence OK — notify client. The payload chunks were already
          * committed by commit_data() in the read loop above. */
+        struct dp_region_cookie dp_cookie;
+
+        dp_count_type((uint8_t)frame_type);
+        dp_region_begin(&dp_cookie);
         callbacks->message_complete(length);
+        dp_region_end(DP_R_LRX_DISPATCH, &dp_cookie);
 
         /* Advance and wrap rx sequence number. */
         config->rx_sequence_number =
@@ -479,6 +506,7 @@ static void serial_rx_thread_fn(void *arg, void *arg1, void *arg2)
     while (true) {
         dbg_rx_thread_iters++;
         if (serial_poll_read(dev, &b, 1) != 1) {
+            dp_count(DP_EV_LRX_SLEEP);
             k_msleep(1);
             continue;
         }

@@ -15,6 +15,8 @@
 #include <embedded80211/multiplexer.h>
 #include <embedded80211/serial.h>
 
+#include "datapath_trace.h"
+
 
 LOG_MODULE_REGISTER(wifi_data, LOG_LEVEL_INF);
 
@@ -117,6 +119,8 @@ static void wifi_rx_forward_thread_fn(void *p1, void *p2, void *p3)
             continue;
         }
 
+        dp_count(DP_EV_RXF_RECV);
+
         /*
          * Only forward frames once associated. When the carrier is off
          * the FMAC still delivers beacons and probe responses, which
@@ -125,6 +129,7 @@ static void wifi_rx_forward_thread_fn(void *p1, void *p2, void *p3)
          * association.
          */
         if (!net_if_is_carrier_ok(wifi_iface)) {
+            dp_count(DP_EV_RXF_DROP_NOCAR);
             continue;
         }
 
@@ -144,25 +149,37 @@ static void wifi_rx_forward_thread_fn(void *p1, void *p2, void *p3)
          *   offers are IP).
          */
         if (ethertype == NET_ETH_PTYPE_EAPOL) {
+            dp_count(DP_EV_RXF_DROP_EAPOL);
             continue;
         }
 
         if ((eth->dst.addr[0] & 0x01U) &&
             !net_eth_is_addr_broadcast(&eth->dst)) {
+            dp_count(DP_EV_RXF_DROP_MCAST);
             continue;
         }
 
         if (net_eth_is_addr_broadcast(&eth->dst) &&
             ethertype != NET_ETH_PTYPE_ARP &&
             ethertype != NET_ETH_PTYPE_IP) {
+            dp_count(DP_EV_RXF_DROP_BCAST);
             continue;
         }
 
+        dp_count_bytes(DP_B_RXF, (uint64_t)len);
+
+        struct dp_region_cookie dp_cookie;
+
+        dp_region_begin(&dp_cookie);
         int rc = serial_mux_send(SERIAL_TYPE_WIFI_DATA,
                      wifi_rx_fwd_buffer, (size_t)len);
+        dp_region_end(DP_R_RXF_SEND, &dp_cookie);
 
         if (rc < 0) {
+            dp_count(DP_EV_RXF_SEND_FAIL);
             LOG_WRN("wifi rx: host forward failed: %d", rc);
+        } else {
+            dp_count(DP_EV_RXF_SENT);
         }
     }
 }
@@ -280,6 +297,7 @@ void wifi_data_message_complete(size_t len)
     struct net_pkt *pkt = net_pkt_alloc_with_buffer(iface, message_length - 14,
                                                     AF_UNSPEC, 0, K_NO_WAIT);
     if (pkt == NULL) {
+        dp_count(DP_EV_TXF_ALLOC_FAIL);
         LOG_ERR("Failed to alloc pkt buffer of size %zu", message_length);
         message_length = 0;
         return;
@@ -325,6 +343,7 @@ void wifi_data_message_complete(size_t len)
     int rc = l2->send(iface, pkt);
 
     if (rc < 0) {
+        dp_count(DP_EV_TXF_L2_FAIL);
         LOG_ERR("wifi_data: l2->send failed: %d", rc);
     }
     /* Driver does not take ownership of net_pkt; caller always frees. */
