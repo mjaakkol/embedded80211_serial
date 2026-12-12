@@ -444,7 +444,10 @@ static void serial_dispatch_frame(struct serial_config *config)
         return;
     }
 
-    LOG_INF("Received complete packet of length %u", (unsigned int)length);
+    /* Per-frame: DBG keeps the data path silent during transfers (the
+     * module registers at LOG_LEVEL_INF, so this compiles out entirely).
+     */
+    LOG_DBG("Received complete packet of length %u", (unsigned int)length);
 
     /* Validate sequence number. */
     if (config->rx_sequence_number != config->serial_header.sequence_number) {

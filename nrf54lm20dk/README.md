@@ -84,6 +84,11 @@ instrumentation is Kconfig-gated module code
 disabled every hook compiles to nothing. Set
 `CONFIG_EMBEDDED80211_DATAPATH_TRACE_INTERVAL_S` to change the window.
 
+Data transfers stay silent: the USB stack log levels (USBD, UDC driver,
+CDC-ACM) are ERR in `prj.conf`, and the per-frame RX log in `serial.c` is
+DBG (compiled out at the module's INF registration). During throughput runs
+only errors log, alongside the periodic trace windows.
+
 Capturing: with no reader attached the RTT up-buffer is a skip-mode ring —
 once it fills, every write is skipped and the ring freezes, and the RAM
 section survives soft resets (a reboot does not clear it). During throughput
