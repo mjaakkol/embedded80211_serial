@@ -151,26 +151,28 @@ static int cmd_wifi_status(void)
 	have_last = true;
 	last_state = status.state;
 
-	LOG_INF("==================");
-	LOG_INF("State: %s", wifi_state_txt(status.state));
+	LOG_DBG("==================");
+	LOG_DBG("State: %s", wifi_state_txt(status.state));
 
 	if (status.state >= WIFI_STATE_ASSOCIATED) {
+		/* Referenced by the BSSID LOG_DBG below: filtered log macros
+		 * still parse their arguments. */
 		uint8_t mac_string_buf[sizeof("xx:xx:xx:xx:xx:xx")];
 
-		LOG_INF("Interface Mode: %s",
+		LOG_DBG("Interface Mode: %s",
 		       wifi_mode_txt(status.iface_mode));
-		LOG_INF("Link Mode: %s",
+		LOG_DBG("Link Mode: %s",
 		       wifi_link_mode_txt(status.link_mode));
-		LOG_INF("SSID: %.32s", status.ssid);
-		LOG_INF("BSSID: %s",
+		LOG_DBG("SSID: %.32s", status.ssid);
+		LOG_DBG("BSSID: %s",
 		       net_sprint_ll_addr_buf(
 				status.bssid, WIFI_MAC_ADDR_LEN,
 				mac_string_buf, sizeof(mac_string_buf)));
-		LOG_INF("Band: %s", wifi_band_txt(status.band));
-		LOG_INF("Channel: %d", status.channel);
-		LOG_INF("Security: %s", wifi_security_txt(status.security));
-		LOG_INF("MFP: %s", wifi_mfp_txt(status.mfp));
-		LOG_INF("RSSI: %d", status.rssi);
+		LOG_DBG("Band: %s", wifi_band_txt(status.band));
+		LOG_DBG("Channel: %d", status.channel);
+		LOG_DBG("Security: %s", wifi_security_txt(status.security));
+		LOG_DBG("MFP: %s", wifi_mfp_txt(status.mfp));
+		LOG_DBG("RSSI: %d", status.rssi);
 	}
 	return 0;
 }
@@ -187,7 +189,7 @@ static void handle_wifi_connect_result(struct net_mgmt_event_callback *cb)
 	if (status->status) {
 		LOG_ERR("Connection failed (%d)", status->status);
 	} else {
-		LOG_INF("Connected");
+		LOG_DBG("Connected");
 		context.connected = true;
 	}
 
@@ -204,12 +206,12 @@ static void handle_wifi_disconnect_result(struct net_mgmt_event_callback *cb)
 	}
 
 	if (context.disconnect_requested) {
-		LOG_INF("Disconnection request %s (%d)",
+		LOG_DBG("Disconnection request %s (%d)",
 			 status->status ? "failed" : "done",
 					status->status);
 		context.disconnect_requested = false;
 	} else {
-		LOG_INF("Received Disconnected");
+		LOG_DBG("Received Disconnected");
 		context.connected = false;
 	}
 
@@ -270,7 +272,7 @@ int start_app(void)
 #ifdef CONFIG_WIFI_READY_LIB
 		int ret;
 
-		LOG_INF("Waiting for Wi-Fi to be ready");
+		LOG_DBG("Waiting for Wi-Fi to be ready");
 		ret = k_sem_take(&wifi_ready_state_changed_sem, K_FOREVER);
 		if (ret) {
 			LOG_ERR("Failed to take semaphore: %d", ret);
@@ -278,7 +280,7 @@ int start_app(void)
 		}
 
 		if (!wifi_ready_status) {
-			LOG_INF("Wi-Fi is not ready");
+			LOG_DBG("Wi-Fi is not ready");
 			/* Perform any cleanup and stop using Wi-Fi and wait for
 			 * Wi-Fi to be ready
 			 */
@@ -289,7 +291,7 @@ int start_app(void)
 		 * (scan / connect / AP via cli_test). Do not auto-connect
 		 * here — a boot-time connect would race the host's
 		 * requests and can leave the driver stuck in SCANNING. */
-		LOG_INF("Wi-Fi ready — proxy mode (host-driven over serial)");
+		LOG_DBG("Wi-Fi ready — proxy mode (host-driven over serial)");
 
 		/* Service the watchdog periodically to prevent HW WDT reset
 		 * if MCUBoot or bootrom left it running. */
@@ -339,7 +341,7 @@ void net_mgmt_callback_init(void)
 
 	net_mgmt_add_event_callback(&net_shell_mgmt_cb);
 
-	LOG_INF("Starting %s with CPU frequency: %d MHz", CONFIG_BOARD, SystemCoreClock/MHZ(1));
+	LOG_DBG("Starting %s with CPU frequency: %d MHz", CONFIG_BOARD, SystemCoreClock/MHZ(1));
 	k_sleep(K_SECONDS(1));
 }
 
@@ -367,23 +369,12 @@ static int register_wifi_ready(void)
 	return ret;
 }
 #endif /* CONFIG_WIFI_READY_LIB */
-/* Probe: verify system workqueue is not starved */
-static struct k_work_delayable sys_wq_probe_work;
-static void sys_wq_probe_fn(struct k_work *work)
-{
-	ARG_UNUSED(work);
-	LOG_INF("sys_wq_probe: system workqueue alive");
-	k_work_reschedule(&sys_wq_probe_work, K_MSEC(5000));
-}
 
 int main(void)
 {
 	int ret = 0;
 
-
-	LOG_INF("Starting %s with CPU frequency: %d MHz", CONFIG_BOARD, SystemCoreClock/MHZ(1));
-	k_work_init_delayable(&sys_wq_probe_work, sys_wq_probe_fn);
-	k_work_reschedule(&sys_wq_probe_work, K_MSEC(3000));
+	LOG_DBG("Starting %s with CPU frequency: %d MHz", CONFIG_BOARD, SystemCoreClock/MHZ(1));
 
 	/* Install watchdog client to service the HW WDT. If the WDT was
 	 * started by MCUBoot or bootrom, this prevents a reset. If the WDT
@@ -404,7 +395,7 @@ int main(void)
 			if (ret) {
 				LOG_WRN("WDT setup failed: %d", ret);
 			} else {
-				LOG_INF("WDT started (timeout %d ms, channel %d)",
+				LOG_DBG("WDT started (timeout %d ms, channel %d)",
 					WDT_TIMEOUT_MS, wdt_channel);
 			}
 		}

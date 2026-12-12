@@ -63,11 +63,88 @@ Same as [../nrf7002dk/README.md](../nrf7002dk/README.md): the stock NCS v3.4.2
 from a work context is never enqueued to the bulk IN endpoint. Re-apply the patch
 after any SDK upgrade / `west update`.
 
+## Quiet datapath (successful run logs nothing)
+
+The co-processor is configured so a successful boot -> connect -> transfer run
+produces no log output on the SEGGER RTT console (up channel 0), keeping log
+volume from perturbing connect / datapath timing. A verified full run logged
+only the single benign boot line below plus genuine `Connection failed` errors
+when a connect actually failed; the iperf transfer itself (RX ~974 kbps /
+TX ~308 kbps on this rig) and every `status=0` connect success logged nothing.
+
+What was silenced (see `prj.conf` and the module sources):
+
+- **SDK / driver levels -> ERR**: `CONFIG_WIFI_NRF70_LOG_LEVEL`,
+  `CONFIG_WIFI_NRF70_BUSLIB_LOG_LEVEL`,
+  `CONFIG_WIFI_NM_WPA_SUPPLICANT_LOG_LEVEL` and the USB stack (USBD / UDC /
+  CDC-ACM). nRF Wi-Fi DBG alone filled the 128 KB ring in under five minutes.
+- **Project modules INF -> DBG**: `wifi_mgmt_proxy`, `net_if_mgmt_proxy`,
+  `wifi_data`, `serial`, `serial_usb`, `multiplexer`, `usbd_init`, `vserial`,
+  `bt_proxy`, `uart` — per-request / per-event / boot banners move to DBG
+  (compiled out at the INF registration). ERR / WRN stay.
+- **Scan-buffer WRN -> DBG**: the 32-result cap is a protobuf schema limit, so
+  excess results in dense RF are expected, not errors; a target AP missed by
+  truncation still fails the connect loudly.
+- **Dropped the failing version probe**: `handle_get_version_request` no longer
+  calls `NET_REQUEST_WIFI_VERSION` (the nRF stack has no `get_version` op; the
+  call always returned `-ENOTSUP` and logged two ERR lines). It reports
+  `has_version=false` directly, which the host gate already tolerates.
+- **Boot banners off**: `CONFIG_NCS_BOOT_BANNER=n` and `CONFIG_BOOT_BANNER=n`
+  (the Zephyr banner takes the NCS one's place, so both must be off).
+- **Removed** the periodic `sys_wq_probe` INF diagnostic.
+
+The one line that remains on every boot is benign and SDK-internal:
+`<err> usbd_cdc_acm: IRQ callback is not set` — the CDC-ACM IRQ work runs
+before `data->cb` is registered (no data consumer yet, nothing is lost). It can
+only be hidden by setting `CONFIG_USBD_CDC_ACM_LOG_LEVEL` to OFF, which would
+also suppress real USB-transport errors (`Failed to enqueue`, ...), so it is
+kept deliberately.
+
+### Re-enabling logs for debugging
+
+Flip the SDK levels back in `prj.conf` (e.g. `CONFIG_WIFI_NRF70_LOG_LEVEL_DBG`),
+re-enable a boot banner for version visibility, and/or re-enable tracing below.
+The module INF->DBG demotions live in source; raise the relevant
+`LOG_MODULE_REGISTER` level temporarily to bring them back.
+
+### Connect race and bring-up recipe
+
+On a **cold boot** the first `iw connect` frequently fails with `status=4`
+(AP_NOT_FOUND): the device picks a BSS from its *last scan results* and never
+scans on its own, so a cold / stale cache finds nothing. The host's
+`connect_worker` completes on the first `ConnectResultEvent` and drops the late
+`status=0`, so the host shows "Not connected" even though the device
+auto-reconnects seconds later (AP station table `associated: yes`, `carrier=1`,
+datapath works). The robust fix is host-side (`.connect` scan-before-connect;
+tolerate the late `status=0`) and is tracked separately. Working recipe:
+
+1. Flash + reset; wait for USB enumeration; `e80211-bind.sh` until
+   `/sys/class/net/wlan1` appears; `ip link set wlan1 up`.
+2. `iw dev wlan1 scan`, then wait ~6-7 s for it to finish.
+3. `iw dev wlan1 connect E80211-DK-TEST`.
+4. If the first attempt returns `status=4`, wait a few seconds for the
+   auto-reconnect (late `status=0`), confirm association from the AP host
+   (`iw dev <ap-iface> station dump`), then re-run the connect on the now-warm
+   device.
+5. `ip addr replace 10.42.0.216/24 dev wlan1` (no DHCP on the Pi).
+
+### RTT capture
+
+`CONFIG_SEGGER_RTT_INIT_MODE_ALWAYS=y` resets the up-ring on every boot (the
+control block persists but the write offset restarts), so the ring holds only
+the current boot; with logging silenced it no longer fills during a transfer.
+To read it: halt over J-Link, `mem32` the `_SEGGER_RTT` control block for the
+up-buffer pointer / size / `WrOff`, then `mem8` the buffer in <=0x1000 chunks
+and decode bytes `[0, WrOff)` — reading the whole buffer also surfaces stale
+pre-reset bytes. (JLinkExe V9.82: every numeric arg is hex; a single `mem8`
+above ~16 KB fails silently.)
+
 ## Datapath performance tracing
 
-This app enables `CONFIG_EMBEDDED80211_DATAPATH_TRACE` (5 s window). The
-co-processor logs a three-line summary of the Wi-Fi data path to the
-SEGGER RTT console (up channel 0) every window:
+`CONFIG_EMBEDDED80211_DATAPATH_TRACE` is **off by default**: the periodic 5 s
+summary window is itself logging during transfers, which defeats the quiet
+datapath. Enable it selectively for performance debugging. It logs a three-line
+summary of the Wi-Fi data path to the RTT console (up channel 0) every window:
 
 - `rxf`: frames received from the radio RX socket, forwarded/dropped counts
   (by filter reason), forwarded bytes, and the time spent handing each frame
@@ -82,20 +159,12 @@ Cycle timings are per-window maxima and totals in microseconds. The
 instrumentation is Kconfig-gated module code
 (`../embedded80211/zephyr/device/datapath_trace.{h,c}`); with the option
 disabled every hook compiles to nothing. Set
-`CONFIG_EMBEDDED80211_DATAPATH_TRACE_INTERVAL_S` to change the window.
+`CONFIG_EMBEDDED80211_DATAPATH_TRACE_INTERVAL_S` to change the window (it only
+applies when tracing is enabled).
 
-Data transfers stay silent: the USB stack log levels (USBD, UDC driver,
-CDC-ACM) are ERR in `prj.conf`, and the per-frame RX log in `serial.c` is
-DBG (compiled out at the module's INF registration). During throughput runs
-only errors log, alongside the periodic trace windows.
-
-Capturing: with no reader attached the RTT up-buffer is a skip-mode ring —
-once it fills, every write is skipped and the ring freezes, and the RAM
-section survives soft resets (a reboot does not clear it). During throughput
-runs the log volume (nRF Wi-Fi DBG plus `usbd_cdc_acm` resubmit warnings) can
-fill even the enlarged 128 KB ring. For reliable capture, read the counters
-straight from RAM instead: halt over J-Link and `mem32` the `dp_events`,
-`dp_type_counts`, `dp_regions`, and `dp_byte_counts` symbols from
-`build/nrf54lm20dk/zephyr/zephyr.elf` (addresses shift with each build);
-deltas across a run give exact totals, and each region's `max` field is
-per-window (the dump thread resets it).
+With tracing enabled the periodic windows log during transfers. For exact
+totals independent of ring capture, read the counters straight from RAM: halt
+over J-Link and `mem32` the `dp_events`, `dp_type_counts`, `dp_regions`, and
+`dp_byte_counts` symbols from `build/nrf54lm20dk/zephyr/zephyr.elf` (addresses
+shift with each build); deltas across a run give exact totals, and each region's
+`max` field is per-window (the dump thread resets it).

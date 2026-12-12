@@ -263,7 +263,7 @@ static void net_if_mgmt_thread_entry(void *p1, void *p2, void *p3)
             continue;
         }
 
-        LOG_INF("net_if_mgmt: processing request, length=%zu", message_length);
+        LOG_DBG("net_if_mgmt: processing request, length=%zu", message_length);
 
         size_t resp_len = sizeof(net_if_mgmt_tx_buffer);
         process_net_if_request(net_if_mgmt_rx_buffer, message_length,

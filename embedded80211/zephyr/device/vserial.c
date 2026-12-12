@@ -99,7 +99,7 @@ static int vserial_init(const struct device *dev)
     k_mutex_init(&data->lock);
     ring_buf_init(&data->rx_ring, VSERIAL_RX_BUF_SIZE, data->rx_buf);
 
-    LOG_INF("vserial: initialized (RX=%u, TX=%u)", VSERIAL_RX_BUF_SIZE, VSERIAL_TX_BUF_SIZE);
+    LOG_DBG("vserial: initialized (RX=%u, TX=%u)", VSERIAL_RX_BUF_SIZE, VSERIAL_TX_BUF_SIZE);
     return 0;
 }
 

@@ -199,7 +199,7 @@ static int bt_proxy_init(void)
 		7, 0, K_NO_WAIT);
 	k_thread_start(&hci_event_tx_thread_data);
 
-	LOG_INF("BT HCI proxy ready (raw HCI channel over IPC)");
+	LOG_DBG("BT HCI proxy ready (raw HCI channel over IPC)");
 	return 0;
 }
 

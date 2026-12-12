@@ -138,7 +138,7 @@ int usbd_stack_init(void)
 		return err;
 	}
 
-	LOG_INF("USB device stack initialized (VID 0x%04X, PID 0x%04X)",
+	LOG_DBG("USB device stack initialized (VID 0x%04X, PID 0x%04X)",
 		USB_DEVICE_VID, USB_DEVICE_PID);
 	return 0;
 }

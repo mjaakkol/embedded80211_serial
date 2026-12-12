@@ -258,11 +258,11 @@ static void wifi_mgmt_thread_entry_point(void *p1, void *p2, void *p3)
     // processing scan results, managing connections, etc.
 
     while (true) {
-        LOG_INF("WiFi Management Thread waiting for events...");
+        LOG_DBG("WiFi Management Thread waiting for events...");
         uint32_t event = k_event_wait(&wifi_mgmt_event, DATA_COMPLETE_EVENT, true, K_FOREVER);
 
         if (event & DATA_COMPLETE_EVENT) {
-            LOG_INF("Data complete event received, length: %zu", message_length);
+            LOG_DBG("Data complete event received, length: %zu", message_length);
 
             size_t response_length = sizeof(wifi_mgmt_tx_buffer);
 
@@ -316,7 +316,7 @@ void wifi_mgmt_message_complete(size_t len)
     // This function is called when a complete message has been received.
     // It can be used to signal the main thread or other components that a message is ready for processing.
 
-    LOG_INF("Message complete, length: %zu", message_length);
+    LOG_DBG("Message complete, length: %zu", message_length);
     msg_pending = true;
     k_event_set(&wifi_mgmt_event, DATA_COMPLETE_EVENT); // Signal the event
 }
@@ -373,7 +373,12 @@ static void send_scan_done_notification(struct net_if *iface, int32_t status)
 static void handle_wifi_scan_result(const struct wifi_scan_result *entry)
 {
     if (scan_result_count >= ARRAY_SIZE(scan_results)) {
-        LOG_WRN("Scan result buffer full, dropping additional results");
+        /* The protobuf schema caps ScanDoneEvent.all_results at
+         * CONFIG_WIFI_MGMT_PROXY_MAX_SCAN_RESULTS (32), so excess results
+         * from a dense-RF scan are expected, not an error. Kept at DBG so a
+         * clean successful connect stays log-free; a target AP missed by
+         * truncation still fails the connect loudly via the connect path. */
+        LOG_DBG("Scan result buffer full, dropping additional results");
         return;
     }
 
@@ -511,7 +516,7 @@ static void wifi_mgmt_net_event_handler(struct net_mgmt_event_callback *cb,
     case NET_EVENT_WIFI_SCAN_RESULT: {
         const struct wifi_scan_result *sr =
             (const struct wifi_scan_result *)cb->info;
-        LOG_INF("WIFI EVT SCAN_RESULT: ssid=%.*s rssi=%d ch=%d",
+        LOG_DBG("WIFI EVT SCAN_RESULT: ssid=%.*s rssi=%d ch=%d",
                 sr ? sr->ssid_length : 0,
                 sr ? (const char *)sr->ssid : "",
                 sr ? sr->rssi : 0,
@@ -523,7 +528,7 @@ static void wifi_mgmt_net_event_handler(struct net_mgmt_event_callback *cb,
         const struct wifi_status *wstatus =
             (const struct wifi_status *)cb->info;
         int32_t status = (wstatus != NULL) ? wstatus->status : 0;
-        LOG_INF("WIFI EVT SCAN_DONE: status=%d", status);
+        LOG_DBG("WIFI EVT SCAN_DONE: status=%d", status);
         send_scan_done_notification(iface, status);
         break;
     }
@@ -547,7 +552,7 @@ static void wifi_mgmt_net_event_handler(struct net_mgmt_event_callback *cb,
         const struct wifi_status *wstatus =
             (const struct wifi_status *)cb->info;
         int32_t status = (wstatus != NULL) ? wstatus->status : 0;
-        LOG_INF("WIFI EVT CONNECT_RESULT: status=%d", status);
+        LOG_DBG("WIFI EVT CONNECT_RESULT: status=%d", status);
         send_status_result_notification(iface,
                                         embedded_wifi_mgmt_WifiEvent_connect_result_event_tag,
                                         status);
@@ -570,7 +575,7 @@ static void wifi_mgmt_net_event_handler(struct net_mgmt_event_callback *cb,
         if (ist == NULL) {
             break;
         }
-        LOG_INF("WIFI EVT IFACE_STATUS: state=%d", ist->state);
+        LOG_DBG("WIFI EVT IFACE_STATUS: state=%d", ist->state);
         if (ist->state == WIFI_STATE_COMPLETED) {
             send_status_result_notification(iface,
                 embedded_wifi_mgmt_WifiEvent_connect_result_event_tag, 0);
@@ -720,7 +725,7 @@ static void process_wifi_mgmt_request(const uint8_t *buffer, size_t length, uint
         return;
     }
 
-    LOG_INF("Processing RequestType enum: %u (payload tag %u)", request.request_id, request.which_payload);
+    LOG_DBG("Processing RequestType enum: %u (payload tag %u)", request.request_id, request.which_payload);
 
     embedded_wifi_mgmt_WifiMgmtResponse response = embedded_wifi_mgmt_WifiMgmtResponse_init_zero;
     response.request_id = (uint32_t)request.request_id;
@@ -893,7 +898,7 @@ static void handle_connect_request(const embedded_wifi_mgmt_WifiConnectRequest *
     resp->error_code = -EIO; // Generic I/O error
     set_status_error_msg_bytes(resp->error_message, "Connect handler init error");
 
-    LOG_INF("Handling Connect Request for iface %u, SSID: %.*s",
+    LOG_DBG("Handling Connect Request for iface %u, SSID: %.*s",
             req->iface_index, (int)req->ssid.size, req->ssid.bytes);
 
     struct net_if *iface = resolve_wifi_iface(req->iface_index);
@@ -994,7 +999,7 @@ static void handle_connect_request(const embedded_wifi_mgmt_WifiConnectRequest *
         resp->error_code = ret;
         set_status_error_msg_bytes(resp->error_message, "Wi-Fi connect request failed");
     } else {
-        LOG_INF("NET_REQUEST_WIFI_CONNECT initiated");
+        LOG_DBG("NET_REQUEST_WIFI_CONNECT initiated");
         resp->success = true;
         resp->error_code = 0;
         set_status_error_msg_bytes(resp->error_message, "Connect initiated");
@@ -1007,7 +1012,7 @@ static void handle_disconnect_request(const embedded_wifi_mgmt_WifiDisconnectReq
     resp->error_code = -EIO;
     set_status_error_msg_bytes(resp->error_message, "Disconnect handler init error");
 
-    LOG_INF("Handling Disconnect Request for iface %u", req->iface_index);
+    LOG_DBG("Handling Disconnect Request for iface %u", req->iface_index);
     struct net_if *iface = resolve_wifi_iface(req->iface_index);
     if (!iface) {
         LOG_ERR("Interface with index %u not found", req->iface_index);
@@ -1022,7 +1027,7 @@ static void handle_disconnect_request(const embedded_wifi_mgmt_WifiDisconnectReq
         resp->error_code = ret;
         set_status_error_msg_bytes(resp->error_message, "Wi-Fi disconnect request failed");
     } else {
-        LOG_INF("NET_REQUEST_WIFI_DISCONNECT initiated");
+        LOG_DBG("NET_REQUEST_WIFI_DISCONNECT initiated");
         resp->success = true;
         resp->error_code = 0;
         set_status_error_msg_bytes(resp->error_message, "Disconnect initiated");
@@ -1036,7 +1041,7 @@ static void handle_scan_request(const embedded_wifi_mgmt_WifiScanRequest *req,
     resp->error_code = -EIO;
     set_status_error_msg_bytes(resp->error_message, "Scan handler init error");
 
-    LOG_INF("Handling Scan Request for iface %u", req->iface_index);
+    LOG_DBG("Handling Scan Request for iface %u", req->iface_index);
     struct net_if *iface = resolve_wifi_iface(req->iface_index);
     if (!iface) {
         LOG_ERR("Interface with index %u not found for scan", req->iface_index);
@@ -1097,7 +1102,7 @@ static void handle_scan_request(const embedded_wifi_mgmt_WifiScanRequest *req,
         resp->error_code = ret;
         set_status_error_msg_bytes(resp->error_message, "Wi-Fi scan request failed");
     } else {
-        LOG_INF("NET_REQUEST_WIFI_SCAN initiated");
+        LOG_DBG("NET_REQUEST_WIFI_SCAN initiated");
         resp->success = true;
         resp->error_code = 0;
         set_status_error_msg_bytes(resp->error_message, "Scan initiated");
@@ -1119,7 +1124,7 @@ static void handle_ap_enable_request(const embedded_wifi_mgmt_WifiApEnableReques
     resp->error_code = -EIO;
     set_status_error_msg_bytes(resp->error_message, "AP enable handler init error");
 
-    LOG_INF("Handling AP Enable Request for iface %u", req->iface_index);
+    LOG_DBG("Handling AP Enable Request for iface %u", req->iface_index);
     struct net_if *iface = resolve_wifi_iface(req->iface_index);
     if (!iface) {
         LOG_ERR("Interface with index %u not found for AP enable", req->iface_index);
@@ -1212,7 +1217,7 @@ static void handle_ap_enable_request(const embedded_wifi_mgmt_WifiApEnableReques
         resp->error_code = ret;
         set_status_error_msg_bytes(resp->error_message, "Wi-Fi AP enable request failed");
     } else {
-        LOG_INF("NET_REQUEST_WIFI_AP_ENABLE initiated");
+        LOG_DBG("NET_REQUEST_WIFI_AP_ENABLE initiated");
         resp->success = true;
         resp->error_code = 0;
         set_status_error_msg_bytes(resp->error_message, "AP enable initiated");
@@ -1225,7 +1230,7 @@ static void handle_ap_disable_request(const embedded_wifi_mgmt_WifiApDisableRequ
     resp->error_code = -EIO;
     set_status_error_msg_bytes(resp->error_message, "AP disable handler init error");
 
-    LOG_INF("Handling AP Disable Request for iface %u", req->iface_index);
+    LOG_DBG("Handling AP Disable Request for iface %u", req->iface_index);
     struct net_if *iface = resolve_wifi_iface(req->iface_index);
     if (!iface) {
         LOG_ERR("Interface with index %u not found for AP disable", req->iface_index);
@@ -1240,7 +1245,7 @@ static void handle_ap_disable_request(const embedded_wifi_mgmt_WifiApDisableRequ
         resp->error_code = ret;
         set_status_error_msg_bytes(resp->error_message, "Wi-Fi AP disable request failed");
     } else {
-        LOG_INF("NET_REQUEST_WIFI_AP_DISABLE initiated");
+        LOG_DBG("NET_REQUEST_WIFI_AP_DISABLE initiated");
         resp->success = true;
         resp->error_code = 0;
         set_status_error_msg_bytes(resp->error_message, "AP disable initiated");
@@ -1249,49 +1254,15 @@ static void handle_ap_disable_request(const embedded_wifi_mgmt_WifiApDisableRequ
 
 static void handle_get_version_request(const embedded_wifi_mgmt_GetWifiVersionRequest *req,
                                        embedded_wifi_mgmt_GetWifiVersionResponse *resp) {
-    LOG_INF("Handling Get Version Request");
-    // Zephyr's wifi_mgmt.h has NET_REQUEST_WIFI_VERSION and struct wifi_version
-    struct wifi_version ver = {0};
-    struct net_if *iface = net_if_get_default(); // Version is usually not iface specific, but API might take one
+    LOG_DBG("Handling Get Version Request");
 
-    resp->has_version = false; // Default
-
-    if (!iface) {
-        LOG_WRN("No default interface for GetVersion, trying with NULL iface");
-        // Some drivers might allow NULL iface for global version
-    }
-
-    int ret = net_mgmt(NET_REQUEST_WIFI_VERSION, iface, &ver, sizeof(ver));
-    if (ret == 0) {
-        resp->has_version = true;
-        // Assuming wifi_version struct has const char* drv_version and const char* fw_version
-        // And proto WifiVersion has driver_major, minor, patch, and firmware_version (pb_bytes_array_t)
-
-        // Placeholder for parsing drv_version string into major/minor/patch
-        // This is highly dependent on the format of ver.drv_version
-        // Example: sscanf(ver.drv_version, "v%u.%u.%u", &major, &minor, &patch);
-        resp->version.driver_major = 0; // Placeholder
-        resp->version.driver_minor = 0; // Placeholder
-        resp->version.driver_patch = 0; // Placeholder
-        LOG_INF("Driver Version String: %s", ver.drv_version ? ver.drv_version : "N/A");
-
-
-        if (ver.fw_version) {
-            set_status_error_msg_bytes(resp->version.firmware_version, ver.fw_version);
-            LOG_INF("Firmware Version String: %s", ver.fw_version);
-        } else {
-            set_status_error_msg_bytes(resp->version.firmware_version, "N/A");
-        }
-    } else {
-        LOG_ERR("NET_REQUEST_WIFI_VERSION failed: %d", ret);
-        // For GET requests that fail to retrieve data, we typically don't send a separate status_resp.
-        // The absence of `has_version` (or it being false) indicates failure.
-        // However, the main switch case expects a payload. If GetVersionResponse is the only one,
-        // it will be sent with has_version=false.
-        // Alternatively, the main switch could be modified to send a status_resp on error for GETs.
-        // For now, just log and send GetVersionResponse with has_version=false.
-        set_status_error_msg_bytes(resp->version.firmware_version, "Failed to get version");
-    }
+    /* The nRF Wi-Fi management stack does not implement get_version:
+     * NET_REQUEST_WIFI_VERSION always fails with -ENOTSUP and emits two
+     * error lines (supplicant_get_version() and this handler). The host
+     * gate tolerates an unavailable version, so report that directly
+     * instead of making a call that can only fail and log. */
+    resp->has_version = false;
+    set_status_error_msg_bytes(resp->version.firmware_version, "Version not supported");
 }
 
 
@@ -1301,7 +1272,7 @@ static void handle_set_ps_config_request(const embedded_wifi_mgmt_SetPowerSaveCo
     resp->error_code = -EIO;
     set_status_error_msg_bytes(resp->error_message, "Set PS config handler init error");
 
-    LOG_INF("Handling Set Power Save Config Request for iface %u", req->iface_index);
+    LOG_DBG("Handling Set Power Save Config Request for iface %u", req->iface_index);
     struct net_if *iface = resolve_wifi_iface(req->iface_index);
     if (!iface) {
         LOG_ERR("Interface with index %u not found for PS config", req->iface_index);
@@ -1378,7 +1349,7 @@ static void handle_set_ps_config_request(const embedded_wifi_mgmt_SetPowerSaveCo
         return;
     }
 
-    LOG_INF("NET_REQUEST_WIFI_PS (SET) success: enabled=%d li=%lu tmo=%lu mode=%d",
+    LOG_DBG("NET_REQUEST_WIFI_PS (SET) success: enabled=%d li=%lu tmo=%lu mode=%d",
             (int)params.enabled, (unsigned long)s->listen_interval_beacons,
             (unsigned long)s->timeout_ms, (int)params.mode);
     resp->success = true;
@@ -1395,7 +1366,7 @@ static void handle_get_ps_config_request(const embedded_wifi_mgmt_GetPowerSaveCo
      * before it is filled. Failure paths set the status explicitly; on
      * success the payload is selected via which_payload in the caller. */
 
-    LOG_INF("Handling Get Power Save Config Request for iface %u", req->iface_index);
+    LOG_DBG("Handling Get Power Save Config Request for iface %u", req->iface_index);
     struct net_if *iface = resolve_wifi_iface(req->iface_index);
     if (!iface) {
         LOG_ERR("Interface with index %u not found for PS config", req->iface_index);
@@ -1417,7 +1388,7 @@ static void handle_get_ps_config_request(const embedded_wifi_mgmt_GetPowerSaveCo
     }
 
     const struct wifi_ps_params *p = &params_retrieved.ps_params;
-    LOG_INF("PS config: enabled=%d li=%u tmo=%u mode=%d wakeup=%d exit=%d",
+    LOG_DBG("PS config: enabled=%d li=%u tmo=%u mode=%d wakeup=%d exit=%d",
             (int)p->enabled, p->listen_interval, p->timeout_ms, (int)p->mode,
             (int)p->wakeup_mode, (int)p->exit_strategy);
 
@@ -1449,7 +1420,7 @@ static void handle_set_reg_domain_request(const embedded_wifi_mgmt_SetRegulatory
     resp->error_code = -EIO;
     set_status_error_msg_bytes(resp->error_message, "Set RegDomain handler init error");
 
-    LOG_INF("Handling Set Regulatory Domain Request for iface %u", req->iface_index);
+    LOG_DBG("Handling Set Regulatory Domain Request for iface %u", req->iface_index);
 
     struct net_if *iface = resolve_wifi_iface(req->iface_index);
     if (!iface) {
@@ -1520,7 +1491,7 @@ static void handle_set_reg_domain_request(const embedded_wifi_mgmt_SetRegulatory
         return;
     }
 
-    LOG_INF("NET_REQUEST_WIFI_REG_DOMAIN (SET) success: %c%c confirmed", want[0], want[1]);
+    LOG_DBG("NET_REQUEST_WIFI_REG_DOMAIN (SET) success: %c%c confirmed", want[0], want[1]);
     resp->success = true;
     resp->error_code = 0;
     set_status_error_msg_bytes(resp->error_message, "Set RegDomain success");
@@ -1535,7 +1506,7 @@ static void handle_get_reg_domain_request(const embedded_wifi_mgmt_GetRegulatory
      * before it is filled. Failure paths set the status explicitly; on
      * success the payload is selected via which_payload in the caller. */
 
-    LOG_INF("Handling Get Regulatory Domain Request for iface %u", req->iface_index);
+    LOG_DBG("Handling Get Regulatory Domain Request for iface %u", req->iface_index);
     struct net_if *iface = resolve_wifi_iface(req->iface_index);
     if (!iface) {
         LOG_ERR("Interface with index %u not found for RegDomain", req->iface_index);
@@ -1564,7 +1535,7 @@ static void handle_get_reg_domain_request(const embedded_wifi_mgmt_GetRegulatory
         return;
     }
 
-    LOG_INF("NET_REQUEST_WIFI_REG_DOMAIN (GET) success. Country: %c%c, %u channels",
+    LOG_DBG("NET_REQUEST_WIFI_REG_DOMAIN (GET) success. Country: %c%c, %u channels",
             reg_domain_retrieved.country_code[0], reg_domain_retrieved.country_code[1],
             reg_domain_retrieved.num_channels);
     data_resp->has_reg_domain = true;
@@ -1606,7 +1577,7 @@ static void handle_get_iface_status_request(const embedded_wifi_mgmt_GetInterfac
      * before it is filled. Failure paths set the status explicitly; on
      * success the payload is selected via which_payload in the caller. */
 
-    LOG_INF("Handling Get Interface Status Request for iface %u", req->iface_index);
+    LOG_DBG("Handling Get Interface Status Request for iface %u", req->iface_index);
     struct net_if *iface = resolve_wifi_iface(req->iface_index);
     if (!iface) {
         LOG_ERR("Interface with index %u not found for status", req->iface_index);
@@ -1625,7 +1596,7 @@ static void handle_get_iface_status_request(const embedded_wifi_mgmt_GetInterfac
         err_resp->error_code = ret;
         set_status_error_msg_bytes(err_resp->error_message, "Get IfaceStatus failed");
     } else {
-        LOG_INF("NET_REQUEST_WIFI_IFACE_STATUS success. State: %d, SSID: %.*s",
+        LOG_DBG("NET_REQUEST_WIFI_IFACE_STATUS success. State: %d, SSID: %.*s",
                 status_retrieved.state, status_retrieved.ssid_len, status_retrieved.ssid);
         data_resp->has_status = true;
         embedded_wifi_mgmt_WifiInterfaceStatus *proto_s = &data_resp->status;
@@ -1673,12 +1644,12 @@ static void handle_get_iface_status_request(const embedded_wifi_mgmt_GetInterfac
 
 
 int init_proxy(void) {
-    LOG_INF("Initializing Wi-Fi Management Proxy");
+    LOG_DBG("Initializing Wi-Fi Management Proxy");
 
 
 
 
-    LOG_INF("Wi-Fi Management Proxy initialized successfully");
+    LOG_DBG("Wi-Fi Management Proxy initialized successfully");
     return 0;
 }
 

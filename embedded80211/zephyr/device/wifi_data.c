@@ -100,7 +100,7 @@ static void wifi_rx_forward_thread_fn(void *p1, void *p2, void *p3)
         return;
     }
 
-    LOG_INF("wifi rx: forwarding iface %d to host", dst.sll_ifindex);
+    LOG_DBG("wifi rx: forwarding iface %d to host", dst.sll_ifindex);
 
     for (;;) {
         ssize_t len = zsock_recv(sock, wifi_rx_fwd_buffer,
@@ -213,13 +213,13 @@ static void wifi_mgmt_event_handler(struct net_mgmt_event_callback *cb,
 		// Stop data transmission
 		break;
     case NET_EVENT_WIFI_AP_STA_DISCONNECTED:
-        LOG_INF("A station disconnected from the AP");
+        LOG_DBG("A station disconnected from the AP");
         break;
     case NET_EVENT_WIFI_AP_STA_CONNECTED:
-        LOG_INF("A station connected to the AP");
+        LOG_DBG("A station connected to the AP");
         break;
     case NET_EVENT_WIFI_CMD_DISCONNECT_COMPLETE:
-        LOG_INF("Wi-Fi disconnect command completed");
+        LOG_DBG("Wi-Fi disconnect command completed");
         // Handle disconnect completion, e.g., reset state or notify user
         break;
 	default:
@@ -231,14 +231,14 @@ static void wifi_mgmt_event_handler(struct net_mgmt_event_callback *cb,
 static void wifi_iface_enumeration_cb(struct net_if *iface, void *user_data)
 {
     if (net_if_is_wifi(iface)) {
-        LOG_INF("Found Wi-Fi interface: %p", iface);
+        LOG_DBG("Found Wi-Fi interface: %p", iface);
         // store only the first one - implement later how to narrow is down to a specific device.
         // multi-device support comes even later.
 
         if (wifi_dev == NULL) {
             wifi_iface = iface;
             wifi_dev = iface->if_dev;
-            LOG_INF("Storing Wi-Fi device: %p", wifi_dev);
+            LOG_DBG("Storing Wi-Fi device: %p", wifi_dev);
 
             /* Register link layer status callback for this interface */
             net_mgmt_init_event_callback(&wifi_mgmt_cb, wifi_mgmt_event_handler, WIFI_MGMT_EVENTS);

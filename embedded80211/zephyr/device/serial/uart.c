@@ -21,7 +21,7 @@ struct serial_config config_serial_uart = {
 
 int  init_uart(void)
 {
-    LOG_INF("Initializing UART...");
+    LOG_DBG("Initializing UART...");
     if (!device_is_ready(uart_dev)) {
         LOG_ERR("UART device not found or not ready!");
         return -ENODEV;
@@ -35,7 +35,7 @@ int  init_uart(void)
                                         uart_dev,
                                         &config_serial_uart);
 
-    LOG_INF("UART initialized successfully");
+    LOG_DBG("UART initialized successfully");
 
     return 0;
 }

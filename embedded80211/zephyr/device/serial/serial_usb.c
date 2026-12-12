@@ -56,7 +56,7 @@ void serial_usb_deferred_init(void)
      * RX transfers and fills the ring buffer that the polling loop
      * in serial_rx_thread_fn reads from. */
     uart_irq_rx_enable(cdc_acm_dev);
-    LOG_INF("USB CDC ACM serial RX thread started (polling mode)");
+    LOG_DBG("USB CDC ACM serial RX thread started (polling mode)");
 
 }
 
@@ -68,7 +68,7 @@ static int init_serial_usb(void)
      * registration are deferred to serial_usb_deferred_init(),
      * which is called from main() after enumeration.
      */
-    LOG_INF("USB CDC ACM backend deferred (will init after enumeration)");
+    LOG_DBG("USB CDC ACM backend deferred (will init after enumeration)");
     return 0;
 }
 

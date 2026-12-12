@@ -152,7 +152,7 @@ int serial_mux_register_interface(enum serial_mux_iface_id iface_id,
     mux_ifaces[iface_id].dev = dev;
     mux_ifaces[iface_id].config = config;
 
-    LOG_INF("Registered serial interface %d (%s)", iface_id, dev->name);
+    LOG_DBG("Registered serial interface %d (%s)", iface_id, dev->name);
     return 0;
 }
 

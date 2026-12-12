@@ -383,7 +383,6 @@ static int serial_read_frame_body(struct serial_config *config)
  * validates the sequence number, notifies the client, and sends an ACK. */
 static void serial_dispatch_frame(struct serial_config *config)
 {
-    const struct device *dev = config->serial_dev;
     enum SerialType frame_type = config->serial_header.type;
     const struct client_callbacks *callbacks = serial_mux_get_callbacks(frame_type);
     const size_t length = config->serial_header.length;
@@ -618,7 +617,7 @@ static void serial_rx_thread_fn(void *arg, void *arg1, void *arg2)
 
 void initialize_uart(struct serial_config *config, bool enable_rx)
 {
-    LOG_INF("Initializing UART...");
+    LOG_DBG("Initializing UART...");
     const struct device *dev = config->serial_dev;
 
     config->parsing_state = PARSING_STATE_TYPE;
@@ -633,13 +632,13 @@ void initialize_uart(struct serial_config *config, bool enable_rx)
     k_thread_name_set(&config->rx_thread, "serial_rx");
 
     if (enable_rx) {
-        LOG_INF("About to enable interrupts");
+        LOG_DBG("About to enable interrupts");
         uart_irq_rx_enable(dev);
     } else {
-        LOG_INF("RX interrupts deferred");
+        LOG_DBG("RX interrupts deferred");
     }
 
-    LOG_INF("UART initialized and RX thread started");
+    LOG_DBG("UART initialized and RX thread started");
 }
 
 void serial_set_crc_enabled(struct serial_config *config, bool enabled)
@@ -648,5 +647,5 @@ void serial_set_crc_enabled(struct serial_config *config, bool enabled)
         return;
     }
     config->crc_enabled = enabled;
-    LOG_INF("Per-frame CRC32C %s", enabled ? "enabled" : "disabled");
+    LOG_DBG("Per-frame CRC32C %s", enabled ? "enabled" : "disabled");
 }
