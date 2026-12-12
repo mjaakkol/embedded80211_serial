@@ -1,0 +1,12 @@
+# Generated kernel-module build outputs (kbuild) — do not commit.
+*.o
+*.ko
+*.mod
+*.mod.c
+*.cmd
+Module.symvers
+modules.order
+
+# Compiled test binaries under tests/ (the test_*.c sources are tracked).
+/tests/test_*
+!/tests/test_*.c
