@@ -14,6 +14,7 @@
 #include "wifi_mgmt_proxy.h"
 #include <embedded80211/multiplexer.h>
 #include "wifi_data.h"
+#include "thread_priorities.h"
 
 LOG_MODULE_REGISTER(wifi_mgmt_proxy, LOG_LEVEL_INF);
 
@@ -29,8 +30,7 @@ LOG_MODULE_REGISTER(wifi_mgmt_proxy, LOG_LEVEL_INF);
  * tripping the stack sentinel check (K_ERR_STACK_CHK_FAIL). 8 KiB leaves
  * ~3 KiB of headroom for deeper connect/EAP call chains. */
 #define WIFI_MGMT_THREAD_STACK_SIZE 8192
-#define WIFI_MGMT_THREAD_PRIORITY 7
-
+/* Thread priority: see thread_priorities.h (the Wi-Fi data path outruns it). */
 
 // --- Nanopb Max Size Defines (ensure these match your .options file or Zephyr limits) ---
 // These are illustrative; actual limits come from Zephyr's wifi.h or your .options file.

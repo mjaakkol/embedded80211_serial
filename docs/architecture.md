@@ -326,6 +326,12 @@ Host is running TCP/IP, DHCP and all protocols above link-layer.
 - **Untrusted input**: all serial/device-provided data is validated
   (lengths, alignment, traffic types, reserved bits, direction, sequence
   state, protocol version) before decoding.
+- **Device-side scheduling**: the data path (Wi-Fi frame forwarding, serial
+  bus RX, Bluetooth HCI egress) runs at a higher priority than the control
+  plane (Wi-Fi and net_if management proxies). The split lives in
+  `embedded80211/zephyr/device/thread_priorities.h` and is asserted at
+  compile time. Air RX frames are time-critical; management requests are
+  host-driven and may wait for the data path to drain.
 - **Build constraints**: the NCS host app must build with `--no-sysbuild`;
   Kconfig warnings are hard errors. The app-local `renode_cortex_m3` board
   provides 32 MiB of RAM (the old `qemu_cortex_m3` 64 KB limit no longer

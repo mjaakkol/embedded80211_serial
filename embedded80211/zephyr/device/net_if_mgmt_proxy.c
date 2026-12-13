@@ -10,6 +10,7 @@
 #include "network_interface.pb.h"
 #include "net_if_mgmt_proxy.h"
 #include <embedded80211/multiplexer.h>
+#include "thread_priorities.h"
 
 LOG_MODULE_REGISTER(net_if_mgmt_proxy, LOG_LEVEL_INF);
 
@@ -17,7 +18,7 @@ LOG_MODULE_REGISTER(net_if_mgmt_proxy, LOG_LEVEL_INF);
  * protobuf structs on the stack alongside nanopb decode and net_if_foreach
  * call chains; 2 KiB is not enough headroom. */
 #define NET_IF_MGMT_THREAD_STACK_SIZE 4096
-#define NET_IF_MGMT_THREAD_PRIORITY   7
+/* Thread priority: see thread_priorities.h (the data path outruns it). */
 #define DATA_COMPLETE_EVENT           BIT(0)
 
 K_EVENT_DEFINE(net_if_mgmt_event);

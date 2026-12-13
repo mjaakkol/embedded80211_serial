@@ -11,6 +11,7 @@
 #include <zephyr/net/wifi.h>
 
 #include "wifi_data.h"
+#include "thread_priorities.h"
 
 #include <embedded80211/multiplexer.h>
 #include <embedded80211/serial.h>
@@ -189,7 +190,7 @@ static void wifi_rx_forward_start(void)
     k_thread_create(&wifi_rx_fwd_thread, wifi_rx_fwd_stack,
             WIFI_RX_FWD_STACK_SIZE,
             (k_thread_entry_t)wifi_rx_forward_thread_fn,
-            NULL, NULL, NULL, K_PRIO_PREEMPT(7), 0, K_NO_WAIT);
+            NULL, NULL, NULL, WIFI_DATA_THREAD_PRIORITY, 0, K_NO_WAIT);
     k_thread_name_set(&wifi_rx_fwd_thread, "wifi_rx_fwd");
 }
 

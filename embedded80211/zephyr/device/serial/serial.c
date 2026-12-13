@@ -11,6 +11,7 @@
 #include <embedded80211/multiplexer.h>
 
 #include "datapath_trace.h"
+#include "thread_priorities.h"
 
 LOG_MODULE_REGISTER(serial, LOG_LEVEL_INF);
 
@@ -628,7 +629,7 @@ void initialize_uart(struct serial_config *config, bool enable_rx)
     k_thread_create(&config->rx_thread, config->rx_thread_stack,
                     sizeof(config->rx_thread_stack),
                     serial_rx_thread_fn, config, NULL, NULL,
-                    K_PRIO_PREEMPT(7), 0, K_NO_WAIT);
+                    SERIAL_RX_THREAD_PRIORITY, 0, K_NO_WAIT);
     k_thread_name_set(&config->rx_thread, "serial_rx");
 
     if (enable_rx) {

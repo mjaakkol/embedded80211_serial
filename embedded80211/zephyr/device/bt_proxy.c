@@ -29,6 +29,7 @@
 #include <embedded80211/multiplexer.h>
 #include <embedded80211/serial.h>
 #include "bt_h4_validate.h"
+#include "thread_priorities.h"
 
 LOG_MODULE_REGISTER(bt_proxy, LOG_LEVEL_INF);
 
@@ -196,7 +197,7 @@ static int bt_proxy_init(void)
 	k_thread_create(&hci_event_tx_thread_data, hci_event_tx_stack,
 		K_THREAD_STACK_SIZEOF(hci_event_tx_stack),
 		hci_event_tx_thread, (void *)&hci_raw_rx_fifo, NULL, NULL,
-		7, 0, K_NO_WAIT);
+		BT_HCI_EVENT_TX_THREAD_PRIORITY, 0, K_NO_WAIT);
 	k_thread_start(&hci_event_tx_thread_data);
 
 	LOG_DBG("BT HCI proxy ready (raw HCI channel over IPC)");
