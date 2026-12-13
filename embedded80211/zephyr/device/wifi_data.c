@@ -284,11 +284,18 @@ void wifi_data_message_complete(size_t len)
         message_length = 0;
         return;
     }
-    /* Pad short frames to the 64-byte Ethernet minimum (excluding FCS). */
+    
+    
+    /*
+    12/13/26: This padding should not be needed as WiFi doesn't have the same minimum frame size as Ethernet. However, the host's AF_PACKET socket expects a minimum of 64 bytes (Ethernet minimum frame size excluding FCS). Therefore, we pad short frames to meet this requirement before sending them to the host.
+
+    Pad short frames to the 64-byte Ethernet minimum (excluding FCS). 
+    
     if (message_length < 64) {
         memset(&wifi_data_tx_buffer[message_length], 0, 64 - message_length);
         message_length = 64;
     }
+    */
 
     /* K_NO_WAIT: a K_FOREVER alloc here blocks the serial RX thread
      * permanently when the Wi-Fi TX path backs up (air congestion under
