@@ -1,6 +1,6 @@
 # 01 — Present non-PSK secured BSS in scan results (beacon/security IE passthrough)
 
-Status: needs-triage
+Status: ready-for-human
 Type: task
 Severity: Medium
 
@@ -114,3 +114,27 @@ for mixed-mode matching.
   to use a remote **open** AP precisely because secured (WPA2/WPA3-mixed) APs
   cannot be joined under this limitation. See
   `docs/wifi_performance_results.md`.
+- 2026-12-13: **design decided + implemented; end-to-end verification pending.**
+  ADR 0017 (`docs/decisions/0017-2026-12-13-wpa3-sae-credential-path.md`)
+  supersedes this issue's "SAE unmatched" limitation via a pragmatic path
+  rather than the full beacon-IE passthrough proposed above:
+  - Scan: the driver fabricates an RSN element for SAE-class BSSes from the
+    firmware's single security enum (SAE AKM `00-0f-ac:8`, CCMP, MFPC — not
+    MFPR, which would trip `wpas_is_sae_avoided()`); `.connect` gains a
+    WPA3-SAE branch offloading `crypto.sae_pwd` as
+    `WifiConnectRequest.sae_password` (field 6) + `mfp` (field 12), forcing
+    `mfp=REQUIRED` on the wire.
+  - Device: `wifi_mgmt_proxy.c` maps SAE/SAE_H2E/SAE_AUTO + MFP; board
+    `prj.conf` enables `CONFIG_WIFI_NM_WPA_SUPPLICANT_WPA3_IMPLEMENTATION_EXT`
+    (PSA; INT collides with NCS `wpa3_psa.c`).
+  - Host wpa_supplicant must be **≥ 2.11** (only 2.11 parses
+    `NL80211_EXT_FEATURE_SAE_OFFLOAD` and sends `crypto.sae_pwd`).
+  - Unit tests pass (`test_req_connect_sae` asserts the exact SAE request
+    bytes); the SAE path reached firmware association
+    (`ConnectResultEvent status=0`).
+
+  **Remaining:** end-to-end join (DHCP + data) is blocked — the board firmware
+  wedged (USB handshake `-110`) after the first successful association and a
+  J-Link SYSRESETREQ did not recover it; a physical power-cycle is needed.
+  Full beacon-IE passthrough (per-AKM fidelity for WPA2/WPA3-mixed) remains
+  the long-term follow-up if single-enum fabrication proves insufficient.

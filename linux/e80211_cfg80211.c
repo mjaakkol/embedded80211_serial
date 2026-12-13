@@ -238,6 +238,28 @@ static void e80211_scan_complete(struct e80211_cfg80211 *cfg, bool aborted,
 				 * selection skips a secured network on an
 				 * "open" BSS ("skip - privacy mismatch"). */
 				caps |= WLAN_CAPABILITY_PRIVACY;
+			} else if (r->security == E80211_SEC_SAE) {
+				/* WPA3-SAE, including transitional WPA2/WPA3
+				 * BSSes the firmware classifies as SAE: same
+				 * CCMP assumption, the SAE AKM
+				 * (00-50-f2:0:8) and MFP capable. Without
+				 * this element wpa_supplicant sees the BSS
+				 * as open and a WPA3 network never matches
+				 * (the join stalls in SCANNING). */
+				static const u8 rsn_sae[] = {
+					48, 20,			/* WLAN_EID_RSN, len */
+					0x01, 0x00,			/* version 1 */
+					0x00, 0x0F, 0xAC, 0x04,	/* group: CCMP */
+					0x01, 0x00,			/* one pairwise */
+					0x00, 0x0F, 0xAC, 0x04,	/* pairwise: CCMP */
+					0x01, 0x00,			/* one AKM */
+					0x00, 0x0F, 0xAC, 0x08,	/* AKM: SAE */
+					0x80, 0x00,			/* caps: MFPC */
+				};
+
+				memcpy(&ie[ielen], rsn_sae, sizeof(rsn_sae));
+				ielen += sizeof(rsn_sae);
+				caps |= WLAN_CAPABILITY_PRIVACY;
 			}
 			/* Capability bit 0 (ESS): userspace skips a scan BSS
 			 * without it ("not ESS"); report infrastructure.
@@ -497,40 +519,64 @@ static void e80211_pmk_to_hex(const u8 *pmk, char *out)
  * the PMK and hands it over in crypto.psk, which we hex-encode into
  * WifiConnectRequest.psk -- the firmware-side wpa_supplicant consumes a
  * 64-hex-char psk as a precomputed PMK and runs the handshake itself.
- * SAE/EAP carry no PMK and stay -EOPNOTSUPP (ADR 0006). */
+ * WPA3-SAE rides SAE authentication offload: the supplicant's passphrase
+ * arrives in crypto.sae_pwd and goes out as WifiConnectRequest.sae_password,
+ * and the firmware-side wpa_supplicant runs SAE. EAP stays -EOPNOTSUPP. */
 static int e80211_cfg80211_connect(struct wiphy *wiphy,
 				   struct net_device *dev,
 				   struct cfg80211_connect_params *sme)
 {
 	struct e80211_cfg80211 *cfg = wiphy_priv(wiphy);
 	struct e80211_connect_params p;
-	u8 req[96], resp[64];
+	u8 req[256], resp[64];
 	char pmk_hex[65];
 	size_t req_len, resp_len;
 	int rc;
 
 	(void)dev;
-	pr_info("e80211: .connect: privacy=%d pmk=%d mfp=%d wpa=0x%08x akms=%d\n",
-		(int)sme->privacy, sme->crypto.psk ? 32 : 0, (int)sme->mfp,
+	pr_info("e80211: .connect: privacy=%d pmk=%d sae=%u mfp=%d wpa=0x%08x akms=%d\n",
+		(int)sme->privacy, sme->crypto.psk ? 32 : 0,
+		sme->crypto.sae_pwd_len, (int)sme->mfp,
 		sme->crypto.wpa_versions, sme->crypto.n_akm_suites);
 	memset(&p, 0, sizeof(p));
 	p.iface_index = cfg->peer_ifindex;
 	p.ssid = sme->ssid;
 	p.ssid_len = sme->ssid_len;
 	if (sme->privacy) {
-		/* WPA2-PSK via 4-way offload: crypto.psk is the 32-byte PMK
-		 * the host supplicant derived (the wiphy advertises
-		 * NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK). Never log
-		 * key material -- metadata only. */
-		if (!sme->crypto.psk)
-			return -EOPNOTSUPP;	/* SAE/EAP: no PMK path */
-		e80211_pmk_to_hex(sme->crypto.psk, pmk_hex);
-		p.security_type = E80211_SEC_PSK;
-		p.psk = (const u8 *)pmk_hex;
-		p.psk_len = 64;
-		pr_info("e80211: WPA2-PSK connect: mfp=%d wpa=0x%08x akms=%d, PMK offloaded\n",
-			(int)sme->mfp, sme->crypto.wpa_versions,
-			sme->crypto.n_akm_suites);
+		if (sme->crypto.sae_pwd && sme->crypto.sae_pwd_len) {
+			/* WPA3-SAE: crypto.sae_pwd is the passphrase the
+			 * host supplicant hands over because the wiphy
+			 * advertises NL80211_EXT_FEATURE_SAE_OFFLOAD; the
+			 * firmware-side wpa_supplicant runs SAE and the
+			 * 4-way itself (ADR 0006). Never log the
+			 * passphrase -- metadata only. */
+			if (sme->crypto.sae_pwd_len > E80211_SAE_PWD_MAX) {
+				pr_warn("e80211: SAE password too long (%u)\n",
+					sme->crypto.sae_pwd_len);
+				return -EINVAL;
+			}
+			p.security_type = E80211_SEC_SAE_AUTO;
+			p.sae_password = sme->crypto.sae_pwd;
+			p.sae_password_len = sme->crypto.sae_pwd_len;
+			p.mfp = E80211_MFP_REQUIRED;
+			pr_info("e80211: WPA3-SAE connect: pwd=%u mfp=%d akms=%d, password offloaded\n",
+				sme->crypto.sae_pwd_len, (int)sme->mfp,
+				sme->crypto.n_akm_suites);
+		} else if (sme->crypto.psk) {
+			/* WPA2-PSK via 4-way offload: crypto.psk is the
+			 * 32-byte PMK the host supplicant derived (the
+			 * wiphy advertises NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK).
+			 * Never log key material -- metadata only. */
+			e80211_pmk_to_hex(sme->crypto.psk, pmk_hex);
+			p.security_type = E80211_SEC_PSK;
+			p.psk = (const u8 *)pmk_hex;
+			p.psk_len = 64;
+			pr_info("e80211: WPA2-PSK connect: mfp=%d wpa=0x%08x akms=%d, PMK offloaded\n",
+				(int)sme->mfp, sme->crypto.wpa_versions,
+				sme->crypto.n_akm_suites);
+		} else {
+			return -EOPNOTSUPP;	/* EAP: no credential path */
+		}
 	} else {
 		p.security_type = E80211_SEC_NONE;
 	}
@@ -1012,18 +1058,30 @@ struct e80211_cfg80211 *e80211_cfg80211_register(struct e80211_bus *bus,
 	 * host-side 4-way is impossible here; the firmware-side
 	 * wpa_supplicant owns it. */
 	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK);
+	/* SAE authentication offload for WPA3-Personal: the host supplicant
+	 * hands its passphrase over in CONNECT (NL80211_ATTR_SAE_PASSWORD)
+	 * instead of running SAE locally; the firmware-side wpa_supplicant
+	 * owns the SAE exchange. */
+	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_SAE_OFFLOAD);
 	wiphy->bands[NL80211_BAND_2GHZ] = &e80211_band_2g;
 	wiphy->bands[NL80211_BAND_5GHZ] = &e80211_band_5g;
 	wiphy->max_scan_ssids = 1;
+	/* Probe-request template IEs: nl80211 rejects TRIGGER_SCAN with
+	 * -EINVAL when the request carries NL80211_ATTR_IE beyond this
+	 * (wpa_supplicant >= 2.11 sends the default template IEs). The
+	 * firmware probes on its own, so the content is advisory. */
+	wiphy->max_scan_ie_len = 256;
 
 	/* Cipher/AKM advertisement: nl80211 rejects a WPA2 CONNECT whose
 	 * pairwise/group ciphers are absent from wiphy->cipher_suites
 	 * (cfg80211_supported_cipher_suite) and whose AKM count exceeds
-	 * max_num_akm_suites. The nRF7002 firmware does CCMP; PSK is the
-	 * only AKM the scan-summary fabrication can express (ADR 0014). */
+	 * max_num_akm_suites. The nRF7002 firmware does CCMP; PSK (WPA2)
+	 * and SAE (WPA3) are the AKMs the scan-summary fabrication can
+	 * express (ADR 0014). */
 	{
 		static const u32 ciphers[] = { WLAN_CIPHER_SUITE_CCMP };
-		static const u32 akms[] = { WLAN_AKM_SUITE_PSK };
+		static const u32 akms[] = { WLAN_AKM_SUITE_PSK,
+					    WLAN_AKM_SUITE_SAE };
 
 		wiphy->cipher_suites = ciphers;
 		wiphy->n_cipher_suites = ARRAY_SIZE(ciphers);

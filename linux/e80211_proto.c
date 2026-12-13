@@ -560,12 +560,13 @@ int e80211_decode_scan_done(const u8 *data, size_t len,
 int e80211_req_connect(u8 *buf, size_t cap, size_t *out_len,
 		       const struct e80211_connect_params *p)
 {
-	u8 subbuf[128];
+	u8 subbuf[256];
 	struct pb_writer sub, w;
 	int rc;
 
 	/* WifiConnectRequest{iface_index=1, ssid=2, security_type=3,
-	 * psk=4, bssid=9}; optional fields omitted when empty. */
+	 * psk=4, sae_password=6, bssid=9, mfp=12}; optional fields omitted
+	 * when empty. */
 	pb_winit(&sub, subbuf, sizeof(subbuf));
 	rc = pb_wfield_u32(&sub, 1, p->iface_index);
 	if (rc)
@@ -581,8 +582,19 @@ int e80211_req_connect(u8 *buf, size_t cap, size_t *out_len,
 		if (rc)
 			return rc;
 	}
+	if (p->sae_password_len) {
+		rc = pb_wfield_len(&sub, 6, p->sae_password,
+				   p->sae_password_len);
+		if (rc)
+			return rc;
+	}
 	if (p->bssid_len) {
 		rc = pb_wfield_len(&sub, 9, p->bssid, p->bssid_len);
+		if (rc)
+			return rc;
+	}
+	if (p->mfp) {
+		rc = pb_wfield_u32(&sub, 12, p->mfp);
 		if (rc)
 			return rc;
 	}

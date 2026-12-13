@@ -94,6 +94,12 @@ static enum wifi_security_type proto_to_zephyr_security(
 		return WIFI_SECURITY_TYPE_PSK_SHA256;
 	case embedded_wifi_mgmt_WifiSecurityType_WIFI_SECURITY_TYPE_SAE:
 		return WIFI_SECURITY_TYPE_SAE;
+	case embedded_wifi_mgmt_WifiSecurityType_WIFI_SECURITY_TYPE_SAE_HNP:
+		return WIFI_SECURITY_TYPE_SAE_HNP;
+	case embedded_wifi_mgmt_WifiSecurityType_WIFI_SECURITY_TYPE_SAE_H2E:
+		return WIFI_SECURITY_TYPE_SAE_H2E;
+	case embedded_wifi_mgmt_WifiSecurityType_WIFI_SECURITY_TYPE_SAE_AUTO:
+		return WIFI_SECURITY_TYPE_SAE_AUTO;
 	case embedded_wifi_mgmt_WifiSecurityType_WIFI_SECURITY_TYPE_EAP:
 		return WIFI_SECURITY_TYPE_EAP;
 	case embedded_wifi_mgmt_WifiSecurityType_WIFI_SECURITY_TYPE_WEP:
@@ -130,7 +136,9 @@ static enum wifi_frequency_bands proto_to_zephyr_band(embedded_wifi_mgmt_WifiBan
 		return WIFI_FREQ_BAND_6_GHZ;
 	case embedded_wifi_mgmt_WifiBand_WIFI_BAND_2_4_GHZ:
 	default:
-		/* ANY (and 2.4 GHz): Zephyr has no "any" band; default to 2.4 GHz. */
+		/* Callers that mean "any band" must map WIFI_BAND_ANY to
+		 * WIFI_FREQ_BAND_UNKNOWN themselves; this helper only covers
+		 * the explicit bands (2.4 GHz is also the fallback). */
 		return WIFI_FREQ_BAND_2_4_GHZ;
 	}
 }
@@ -957,7 +965,9 @@ static void handle_connect_request(const embedded_wifi_mgmt_WifiConnectRequest *
         }
         params.psk = (uint8_t*)req->psk.bytes;
         params.psk_length = req->psk.size;
-    } else if (params.security == WIFI_SECURITY_TYPE_SAE) {
+    } else if (params.security == WIFI_SECURITY_TYPE_SAE ||
+               params.security == WIFI_SECURITY_TYPE_SAE_H2E ||
+               params.security == WIFI_SECURITY_TYPE_SAE_AUTO) {
         if (req->sae_password.size == 0 || req->sae_password.size > MAX_SAE_PASSWORD_LEN_CB) {
             LOG_WRN("Invalid SAE password length: %zu", req->sae_password.size);
             resp->error_code = -EINVAL;
@@ -990,7 +1000,12 @@ static void handle_connect_request(const embedded_wifi_mgmt_WifiConnectRequest *
      */
     params.timeout = DIV_ROUND_UP(req->timeout_ms, 1000);
     params.mfp = proto_to_zephyr_mfp(req->mfp);
-    params.band = proto_to_zephyr_band(req->band);
+    /* WIFI_BAND_ANY means "no band restriction". Zephyr spells that
+     * WIFI_FREQ_BAND_UNKNOWN, which supp_api tests to skip the per-band
+     * scan_freq restriction; routing ANY through the helper's 2.4 GHz
+     * default would hide 5/6 GHz BSSes from the connect-time scan. */
+    params.band = (req->band == embedded_wifi_mgmt_WifiBand_WIFI_BAND_ANY) ?
+                  WIFI_FREQ_BAND_UNKNOWN : proto_to_zephyr_band(req->band);
     // params.bandwidth = (enum wifi_frequency_bandwidths) req->bandwidth; // Map from WifiFrequencyBandwidth proto
 
     int ret = net_mgmt(NET_REQUEST_WIFI_CONNECT, iface, &params, sizeof(params));

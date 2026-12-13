@@ -189,14 +189,22 @@ int e80211_decode_scan_done(const u8 *data, size_t len,
  * inside a WifiMgmtNotification. */
 #define E80211_SSID_MAX		32u	/* Zephyr wifi_connect_req_params.ssid */
 #define E80211_PSK_MAX		64u	/* WEP hex max; PSK passphrase 8-63 */
+#define E80211_SAE_PWD_MAX	128u	/* firmware MAX_SAE_PASSWORD_LEN_CB */
 
 /* WifiSecurityType (wifi.proto) values the driver selects. */
 #define E80211_SEC_NONE		1u	/* WIFI_SECURITY_TYPE_NONE (open) */
 #define E80211_SEC_PSK		3u	/* WIFI_SECURITY_TYPE_PSK (WPA2-PSK) */
+#define E80211_SEC_SAE		7u	/* WIFI_SECURITY_TYPE_SAE (WPA3-SAE) */
+#define E80211_SEC_SAE_AUTO	14u	/* ..._SAE_AUTO (HnP and H2E) */
+
+/* WifiMfpOptions (wifi.proto). OPTIONAL (0) is the proto3 default and is
+ * omitted from the wire, which the device decodes as OPTIONAL. */
+#define E80211_MFP_REQUIRED	1u
 
 /* Parameters for e80211_req_connect. Optional fields are omitted from the
  * wire when their length is 0; open networks set security_type to
- * E80211_SEC_NONE and leave psk NULL. */
+ * E80211_SEC_NONE and leave psk NULL. WPA3-SAE carries sae_password (a
+ * passphrase, never a PMK) and mfp instead of psk. */
 struct e80211_connect_params {
 	u32		iface_index;
 	const u8	*ssid;
@@ -204,6 +212,9 @@ struct e80211_connect_params {
 	u32		security_type;	/* WifiSecurityType */
 	const u8	*psk;
 	size_t		psk_len;
+	const u8	*sae_password;	/* WPA3-SAE passphrase */
+	size_t		sae_password_len;
+	u32		mfp;		/* WifiMfpOptions; 0 = omit */
 	const u8	*bssid;		/* optional directed connect */
 	size_t		bssid_len;
 };

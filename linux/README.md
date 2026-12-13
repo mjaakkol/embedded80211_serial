@@ -81,7 +81,10 @@ reference host implementation and the pairing target for this driver.
   support it — capability advertising must exclude it.
 - **Security**: open, WEP, WPA2-PSK (CCMP), WPA3-SAE, PMF (MFP optional/
   required). Enterprise/EAP is enumerated in the proto but has no working
-  credential path in firmware today (R5).
+  credential path in firmware today (R5). WPA3-SAE uses SAE authentication
+  offload (ADR 0017): the passphrase goes to firmware, which runs SAE and the
+  4-way. This requires host **wpa_supplicant >= 2.11** — 2.10 never parses
+  `NL80211_EXT_FEATURE_SAE_OFFLOAD` and never hands over `crypto.sae_pwd`.
 - **AP mode**: the full proto surface exists, but the NCS `nrf_wifi` driver
   returns `-ENOTSUP` for AP enable on this board → out of MVP (R4).
 - **BLE**: SoftDevice Controller on the network core; raw HCI (H4) is exposed
