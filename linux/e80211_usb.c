@@ -201,9 +201,16 @@ static int usb_stop(struct e80211_transport *t)
 {
 	struct e80211_usb *usb = t->priv;
 
+	/* Cancel the RX work before retiring the URBs. usb_rx_work_fn()
+	 * re-submits rx_urb on every completion, so killing the URB first can
+	 * leave a freshly re-submitted URB in flight that usb_free_urb() in
+	 * disconnect() then frees underneath the HCD (refcount UAF /
+	 * "RX resubmit failed" under rebind storms). Cancelling the work
+	 * first guarantees no further submission, so the usb_kill_urb() below
+	 * retires any in-flight URB before it is freed. */
+	cancel_work_sync(&usb->rx_work);
 	usb_kill_urb(usb->rx_urb);
 	usb_kill_urb(usb->tx_urb);
-	cancel_work_sync(&usb->rx_work);
 	usb->sink = NULL;
 	usb->bus = NULL;
 	return 0;
