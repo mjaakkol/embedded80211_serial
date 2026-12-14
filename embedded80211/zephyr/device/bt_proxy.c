@@ -118,6 +118,15 @@ void bt_proxy_commit_data(size_t len)
 	LOG_DBG("Accumulated %zu bytes (total: %zu)", len, hci_rx_buffer_len);
 }
 
+void bt_proxy_message_abort(void)
+{
+    /* The serial layer abandoned an in-progress frame after committing
+     * bytes (seq mismatch / CRC failure / buffer exhaustion / read
+     * error): drop the partial length so the next frame starts at
+     * offset 0. */
+    hci_rx_buffer_len = 0;
+}
+
 /**
  * @brief Complete HCI message received - send to the Bluetooth controller.
  *

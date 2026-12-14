@@ -268,6 +268,16 @@ void wifi_data_commit_data(size_t len)
     message_length += len; // Update the total message length
 }
 
+void wifi_data_message_abort(void)
+{
+    /* The serial layer abandoned an in-progress frame after committing
+     * bytes (seq mismatch / CRC failure / buffer exhaustion / read
+     * error): drop the partial length so the next frame starts at
+     * offset 0 — otherwise the stale offset eventually exceeds the
+     * buffer capacity and acquire_buffer() fails forever. */
+    message_length = 0;
+}
+
 void wifi_data_message_complete(size_t len)
 {
     ARG_UNUSED(len);

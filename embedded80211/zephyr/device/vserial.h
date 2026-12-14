@@ -38,5 +38,6 @@ void vserial_commit_data(size_t len);
  * @param len Length of message payload
  */
 void vserial_message_complete(size_t len);
+void vserial_message_abort(void);
 
 #endif /* _VSERIAL_H_ */

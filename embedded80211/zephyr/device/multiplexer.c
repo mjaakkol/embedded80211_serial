@@ -11,6 +11,7 @@
 bool bt_proxy_acquire_buffer(uint8_t **data, size_t len);
 void bt_proxy_commit_data(size_t len);
 void bt_proxy_message_complete(size_t len);
+void bt_proxy_message_abort(void);
 
 bool ot_proxy_acquire_buffer(uint8_t **data, size_t len);
 void ot_proxy_commit_data(size_t len);
@@ -32,6 +33,7 @@ static struct client_callbacks mux_callbacks[SERIAL_TYPE_UNKNOWN] = {
         .acquire_buffer = wifi_mgmt_acquire_buffer,
         .commit_data = wifi_mgmt_commit_data,
         .message_complete = wifi_mgmt_message_complete,
+        .message_abort = wifi_mgmt_message_abort,
     },
 #endif
 #if defined(CONFIG_SERIAL_PROXY_WIFI_DATA)
@@ -39,6 +41,7 @@ static struct client_callbacks mux_callbacks[SERIAL_TYPE_UNKNOWN] = {
         .acquire_buffer = wifi_data_acquire_buffer,
         .commit_data = wifi_data_commit_data,
         .message_complete = wifi_data_message_complete,
+        .message_abort = wifi_data_message_abort,
     },
 #endif
 #if defined(CONFIG_SERIAL_PROXY_NET_IF_MGMT)
@@ -46,6 +49,7 @@ static struct client_callbacks mux_callbacks[SERIAL_TYPE_UNKNOWN] = {
         .acquire_buffer = net_if_mgmt_acquire_buffer,
         .commit_data = net_if_mgmt_commit_data,
         .message_complete = net_if_mgmt_message_complete,
+        .message_abort = net_if_mgmt_message_abort,
     },
 #endif
 #if defined(CONFIG_SERIAL_PROXY_BT)
@@ -53,6 +57,7 @@ static struct client_callbacks mux_callbacks[SERIAL_TYPE_UNKNOWN] = {
         .acquire_buffer = bt_proxy_acquire_buffer,
         .commit_data = bt_proxy_commit_data,
         .message_complete = bt_proxy_message_complete,
+        .message_abort = bt_proxy_message_abort,
     },
 #endif
 #if defined(CONFIG_SERIAL_PROXY_OT)
@@ -60,6 +65,7 @@ static struct client_callbacks mux_callbacks[SERIAL_TYPE_UNKNOWN] = {
         .acquire_buffer = ot_proxy_acquire_buffer,
         .commit_data = ot_proxy_commit_data,
         .message_complete = ot_proxy_message_complete,
+        /* No cumulative accounting in the ot stub: nothing to abort. */
     },
 #endif
 #if defined(CONFIG_SERIAL_PROXY_VSERIAL)
@@ -67,6 +73,7 @@ static struct client_callbacks mux_callbacks[SERIAL_TYPE_UNKNOWN] = {
         .acquire_buffer = vserial_acquire_buffer,
         .commit_data = vserial_commit_data,
         .message_complete = vserial_message_complete,
+        .message_abort = vserial_message_abort,
     },
 #endif
 };

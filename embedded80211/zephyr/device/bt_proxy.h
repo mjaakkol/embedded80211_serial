@@ -33,6 +33,7 @@ void bt_proxy_commit_data(size_t len);
  * @param len Total length of the complete HCI frame
  */
 void bt_proxy_message_complete(size_t len);
+void bt_proxy_message_abort(void);
 
 
 #endif /* _BT_PROXY_H_ */

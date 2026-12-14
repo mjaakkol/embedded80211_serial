@@ -59,6 +59,16 @@ struct client_callbacks {
     bool (*acquire_buffer)(uint8_t **data, size_t len);
     void (*commit_data)(size_t len);
     void (*message_complete)(size_t len);
+    /* Optional: called when the serial layer abandons an in-progress frame
+     * after bytes were already committed via commit_data() (sequence
+     * mismatch, CRC failure, mid-frame buffer exhaustion, read error).
+     * Clients with cumulative accounting (a message-length offset) must
+     * reset it here; a leaked offset corrupts the next frame and — once it
+     * exceeds the buffer capacity — wedges acquire_buffer() permanently,
+     * because the client's own reset only runs after a message_complete()
+     * that can then never arrive. NULL = the client keeps no cumulative
+     * state. */
+    void (*message_abort)(void);
 };
 
 struct serial_config {

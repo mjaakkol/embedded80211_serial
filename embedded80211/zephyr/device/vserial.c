@@ -135,6 +135,15 @@ void vserial_commit_data(size_t len)
     vserial_inst.tx_offset += len;
 }
 
+void vserial_message_abort(void)
+{
+    /* The serial layer abandoned an in-progress frame after committing
+     * bytes (seq mismatch / CRC failure / buffer exhaustion / read
+     * error): drop the partial offset so the next frame starts at
+     * offset 0. */
+    vserial_inst.tx_offset = 0;
+}
+
 void vserial_message_complete(size_t len)
 {
     /*

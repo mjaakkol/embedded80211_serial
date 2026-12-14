@@ -257,13 +257,40 @@ static int serial_poll_read(const struct device *dev, uint8_t *buf, int size)
     return count;
 }
 
+/* serial_read_frame_body() return code: the frame was acknowledged
+ * (OUT_OF_BUFFERS) and abandoned internally — the RX thread must NOT
+ * dispatch it; a partially received frame must never reach
+ * message_complete(). */
+#define SERIAL_FRAME_ABANDONED (-ECANCELED)
+
+/* Notify the client that an in-progress frame was abandoned after bytes
+ * were committed into its buffer (sequence mismatch, CRC failure,
+ * mid-frame buffer exhaustion, or a read error). Clients with cumulative
+ * accounting reset their partial state here; otherwise the stale committed
+ * length leaks into the next frame and — once it exceeds the buffer
+ * capacity — acquire_buffer() fails forever, because the client's own
+ * reset only runs after a message_complete() that can never arrive. Only
+ * called when the abandoned frame actually committed bytes (bytes_read >
+ * 0) and the client wired message_abort. */
+static void serial_abort_partial_frame(struct serial_config *config)
+{
+    const struct client_callbacks *callbacks;
+
+    if (config->bytes_read == 0)
+        return;
+    callbacks = serial_mux_get_callbacks(config->serial_header.type);
+    if (callbacks != NULL && callbacks->message_abort != NULL)
+        callbacks->message_abort();
+}
+
 /* Reads the frame body (payload plus, when the crc bit is set, the 4-byte
  * CRC32C trailer) from the FIFO into the client buffer. The running CRC is
  * updated with every byte read, so the payload need not be contiguous.
  *
- * Returns 0 when the body is fully read (or the frame was dropped with the
- * parser reset), -EAGAIN when the FIFO is empty and more data is needed, or
- * a negative errno on a read error. */
+ * Returns 0 when the body is fully read, SERIAL_FRAME_ABANDONED when the
+ * frame was acked and abandoned internally (buffer exhaustion), -EAGAIN
+ * when the FIFO is empty and more data is needed, or a negative errno on
+ * a read error. */
 static int serial_read_frame_body(struct serial_config *config)
 {
     const struct device *dev = config->serial_dev;
@@ -331,6 +358,9 @@ static int serial_read_frame_body(struct serial_config *config)
                 dp_count(DP_EV_LRX_BUF_FAIL);
                 send_ack(config, frame_type, config->serial_header.sequence_number,
                          ERROR_TYPE_OUT_OF_BUFFERS);
+                /* Chunks committed before the failure must not leak into
+                 * the next frame's cumulative accounting. */
+                serial_abort_partial_frame(config);
                 /* Drain remaining bytes so the CDC-ACM RX ring buffer cannot
                  * fill up and throttle the OUT-endpoint re-arm (rx_fifo_work).
                  * Without this, the residual payload wedges the ring, the
@@ -343,7 +373,7 @@ static int serial_read_frame_body(struct serial_config *config)
                 config->parsing_state = PARSING_STATE_TYPE;
                 config->bytes_read = 0;
                 config->trailer_read = 0;
-                return 0;
+                return SERIAL_FRAME_ABANDONED;
             }
 
             /* `data_buffer` already points at &buf[bytes_read]: the client
@@ -414,6 +444,9 @@ static void serial_dispatch_frame(struct serial_config *config)
              * corrupted payload to the proxy. */
             send_ack(config, frame_type, config->rx_sequence_number,
                      ERROR_TYPE_LENGTH_TOO_LONG);
+            /* The corrupted frame's committed bytes must not leak into
+             * the next frame's cumulative accounting. */
+            serial_abort_partial_frame(config);
             config->parsing_state = PARSING_STATE_TYPE;
             config->bytes_read = 0;
             config->trailer_read = 0;
@@ -457,6 +490,9 @@ static void serial_dispatch_frame(struct serial_config *config)
         dp_count(DP_EV_LRX_SEQ_ERR);
         send_ack(config, frame_type, config->rx_sequence_number,
                  ERROR_TYPE_INCORRECT_SEQUENCE_NUMBER);
+        /* The rejected frame's committed bytes must not leak into the
+         * next frame's cumulative accounting. */
+        serial_abort_partial_frame(config);
         /* Reset expected sequence to 0 per AGENTS spec. */
         config->rx_sequence_number = 0;
     } else {
@@ -601,8 +637,16 @@ static void serial_rx_thread_fn(void *arg, void *arg1, void *arg2)
         if (rc == -EAGAIN) {
             continue; /* need more body bytes */
         }
+        if (rc == SERIAL_FRAME_ABANDONED) {
+            /* Acked (OUT_OF_BUFFERS) and reset internally — must not
+             * dispatch a partially received frame. */
+            continue;
+        }
         if (rc < 0) {
             LOG_ERR("Frame body read error: %d", rc);
+            /* Partially committed bytes must not leak into the next
+             * frame's cumulative accounting. */
+            serial_abort_partial_frame(config);
             config->parsing_state = PARSING_STATE_TYPE;
             config->bytes_read = 0;
             config->trailer_read = 0;

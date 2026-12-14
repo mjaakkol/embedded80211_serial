@@ -329,6 +329,16 @@ void wifi_mgmt_message_complete(size_t len)
     k_event_set(&wifi_mgmt_event, DATA_COMPLETE_EVENT); // Signal the event
 }
 
+void wifi_mgmt_message_abort(void)
+{
+    /* The serial layer abandoned an in-progress frame after committing
+     * bytes (seq mismatch / CRC failure / buffer exhaustion / read
+     * error): drop the partial length so the next frame starts at
+     * offset 0. msg_pending is untouched — it is only set by
+     * message_complete(), which never ran for an abandoned frame. */
+    message_length = 0;
+}
+
 
 /* --- Wi-Fi scan result reporting -------------------------------------------
  *
