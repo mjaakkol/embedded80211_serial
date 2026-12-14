@@ -9,6 +9,11 @@
 #include <linux/string.h>
 #include <linux/kernel.h>
 #include <linux/printk.h>
+#include <linux/completion.h>
+#include <linux/delay.h>
+#include <linux/kthread.h>
+#include <linux/ktime.h>
+#include <linux/math64.h>
 
 #include "e80211_mock.h"
 #include "e80211_bus.h"
@@ -32,7 +37,10 @@ struct e80211_mock {
 	u8	resp[MOCK_RESP_MAX];
 	size_t	resp_len;
 	int	inject_oob;
-	bool	inject_incorrect_seq;
+	int	inject_seq_n;	/* INCORRECT_SEQUENCE error ACKs to inject */
+	bool	defer_resp;	/* hold responses for on-demand delivery */
+	u8	last_type;	/* type of the most recent data request */
+	u8	last_seq;		/* seq of the most recent data request */
 	u8	dev_seq;		/* device->host TX seq (unchecked by host) */
 
 	u8	tx[MOCK_TX_MAX][MOCK_TX_FRAME_MAX];
@@ -100,8 +108,20 @@ void e80211_mock_inject_out_of_buffers(struct e80211_mock *m, int n)
 
 void e80211_mock_inject_incorrect_seq(struct e80211_mock *m)
 {
+	e80211_mock_inject_incorrect_seq_n(m, 1);
+}
+
+void e80211_mock_inject_incorrect_seq_n(struct e80211_mock *m, int n)
+{
 	mutex_lock(&m->lock);
-	m->inject_incorrect_seq = true;
+	m->inject_seq_n = n;
+	mutex_unlock(&m->lock);
+}
+
+void e80211_mock_set_defer(struct e80211_mock *m, bool defer)
+{
+	mutex_lock(&m->lock);
+	m->defer_resp = defer;
 	mutex_unlock(&m->lock);
 }
 
@@ -178,6 +198,21 @@ int e80211_mock_deliver(struct e80211_mock *m, int type, int no_ack,
 				  payload, len);
 }
 
+void e80211_mock_deliver_response(struct e80211_mock *m)
+{
+	u8	seq;
+
+	/* Defer-mode counterpart of the synchronous canned response:
+	 * deliver it for the most recent captured data request. Same
+	 * lock-discipline as e80211_mock_deliver(). */
+	mutex_lock(&m->lock);
+	seq = m->dev_seq++;
+	mutex_unlock(&m->lock);
+
+	(void)mock_deliver_frame(m, m->last_type, 1, seq,
+				 E80211_NO_ERROR, m->resp, m->resp_len);
+}
+
 static int mock_start(struct e80211_transport *t, struct e80211_bus *bus,
 		      const struct e80211_sink *sink)
 {
@@ -227,21 +262,30 @@ static int mock_send_frame(struct e80211_transport *t, const u8 *buf,
 			     (u8)(MOCK_PI_MASK >> 8),
 			     MOCK_PI_NEXT_SEQ };
 
+		/* PI queries are always answered inline — even in defer
+		 * mode — because the engine re-syncs through them. */
 		rc = mock_deliver_frame(m, E80211_PROTOCOL_INFO, 1,
 					m->dev_seq++, E80211_NO_ERROR, pi, 4);
 	} else if (hdr.length == 0) {
 		/* Host ACK of a device frame: captured, nothing to answer. */
-	} else if (m->inject_oob > 0) {
-		m->inject_oob--;
-		rc = mock_deliver_frame(m, hdr.type, 1, hdr.seq,
-					E80211_OUT_OF_BUFFERS, NULL, 0);
-	} else if (m->inject_incorrect_seq) {
-		m->inject_incorrect_seq = false;
-		rc = mock_deliver_frame(m, hdr.type, 1, hdr.seq,
-					E80211_INCORRECT_SEQUENCE, NULL, 0);
 	} else {
-		rc = mock_deliver_frame(m, hdr.type, 1, m->dev_seq++,
-					E80211_NO_ERROR, m->resp, m->resp_len);
+		/* Remember the request for deferred response delivery. */
+		m->last_type = hdr.type;
+		m->last_seq = hdr.seq;
+		if (m->inject_oob > 0) {
+			m->inject_oob--;
+			rc = mock_deliver_frame(m, hdr.type, 1, hdr.seq,
+						E80211_OUT_OF_BUFFERS, NULL, 0);
+		} else if (m->inject_seq_n > 0) {
+			m->inject_seq_n--;
+			rc = mock_deliver_frame(m, hdr.type, 1, hdr.seq,
+						E80211_INCORRECT_SEQUENCE,
+						NULL, 0);
+		} else if (!m->defer_resp) {
+			rc = mock_deliver_frame(m, hdr.type, 1, m->dev_seq++,
+						E80211_NO_ERROR, m->resp,
+						m->resp_len);
+		}
 	}
 
 	mutex_unlock(&m->lock);
@@ -492,6 +536,202 @@ static void selftest_seq_wrap(void)
 	e80211_mock_destroy(m);
 }
 
+/* --- Concurrency / recovery self-test helpers ------------------------- */
+
+struct req_thread_arg {
+	struct e80211_bus *bus;
+	const u8 *req;
+	size_t req_len;
+	u32 timeout_ms;
+	u8 resp[64];
+	size_t resp_cap;
+	int rc;
+	struct completion done;
+};
+
+static int req_thread_fn(void *data)
+{
+	struct req_thread_arg *a = data;
+	size_t resp_len = a->resp_cap ? a->resp_cap : sizeof(a->resp);
+
+	a->rc = e80211_bus_request(a->bus, E80211_WIFI_MGMT, a->req,
+				   a->req_len, a->resp, &resp_len,
+				   a->timeout_ms, NULL, NULL);
+	complete(&a->done);
+	return 0;
+}
+
+/* Wait (bounded) until the mock captured at least `n` TX frames. */
+static bool wait_tx_count(struct e80211_mock *m, size_t n, int timeout_ms)
+{
+	while (e80211_mock_tx_count(m) < n && timeout_ms > 0) {
+		msleep(1);
+		timeout_ms--;
+	}
+	return e80211_mock_tx_count(m) >= n;
+}
+
+/* Single-flight: a second concurrent bus_request must block on the
+ * request slot instead of clobbering it (the wire carries no request ID,
+ * so a clobbered slot misroutes the first requester's response). */
+static void selftest_request_serialization(void)
+{
+	struct e80211_mock *m;
+	struct e80211_bus *bus = selftest_open(&m);
+	static const u8 req[2] = { 0x08, 0x00 };
+	static const u8 canned[2] = { 0x08, 0x01 };
+	struct req_thread_arg a, b;
+	struct task_struct *tid_a, *tid_b;
+	bool serialized;
+
+	if (!bus)
+		return;
+	e80211_mock_set_response(m, canned, sizeof(canned));
+	e80211_mock_set_defer(m, true);
+
+	memset(&a, 0, sizeof(a));
+	a.bus = bus;
+	a.req = req;
+	a.req_len = sizeof(req);
+	a.timeout_ms = 2000;
+	a.resp_cap = sizeof(a.resp);
+	init_completion(&a.done);
+	tid_a = kthread_run(req_thread_fn, &a, "e80211_req_a");
+	MOCK_EXPECT(!IS_ERR(tid_a), "kthread A spawn");
+	MOCK_EXPECT(wait_tx_count(m, 2, 1000), "A's request sent");
+
+	memset(&b, 0, sizeof(b));
+	b.bus = bus;
+	b.req = req;
+	b.req_len = sizeof(req);
+	b.timeout_ms = 2000;
+	b.resp_cap = sizeof(b.resp);
+	init_completion(&b.done);
+	tid_b = kthread_run(req_thread_fn, &b, "e80211_req_b");
+	MOCK_EXPECT(!IS_ERR(tid_b), "kthread B spawn");
+	/* With single-flight serialization B blocks on req_lock and has
+	 * NOT sent yet; without it B would clobber A's request slot. */
+	msleep(100);
+	serialized = (e80211_mock_tx_count(m) == 2);
+
+	e80211_mock_deliver_response(m);	/* answers A */
+	MOCK_EXPECT(wait_for_completion_timeout(&a.done,
+				msecs_to_jiffies(2000)) != 0, "A completed");
+	if (!IS_ERR(tid_a))
+		kthread_stop(tid_a);
+	MOCK_EXPECT(serialized, "concurrent request not serialized");
+	MOCK_EXPECT(a.rc == 0, "A rc=%d", a.rc);
+
+	MOCK_EXPECT(wait_tx_count(m, 3, 1000), "B's request sent after A");
+	e80211_mock_deliver_response(m);	/* answers B */
+	MOCK_EXPECT(wait_for_completion_timeout(&b.done,
+				msecs_to_jiffies(2000)) != 0, "B completed");
+	if (!IS_ERR(tid_b))
+		kthread_stop(tid_b);
+	MOCK_EXPECT(b.rc == 0, "B rc=%d", b.rc);
+
+	e80211_mock_set_defer(m, false);
+	e80211_bus_destroy(bus);
+	e80211_mock_destroy(m);
+}
+
+/* OUT_OF_BUFFERS with a stolen slot: a concurrent sender advances tx_seq
+ * inside the requester's backoff window. The device never consumed the
+ * request's seq, so the requester must fail (-EBUSY) instead of resending
+ * onto an advanced counter — and the link must converge afterwards. */
+static void selftest_out_of_buffers_clobber(void)
+{
+	struct e80211_mock *m;
+	struct e80211_bus *bus = selftest_open(&m);
+	static const u8 req[2] = { 0x08, 0x00 };
+	static const u8 canned[2] = { 0x08, 0x01 };
+	static const u8 data[1] = { 0xaa };
+	struct req_thread_arg a;
+	u8 frame[16];
+	struct e80211_header hdr;
+	u8 resp[64];
+	size_t resp_len = sizeof(resp);
+	struct task_struct *tid;
+	int rc;
+
+	if (!bus)
+		return;
+	e80211_mock_set_response(m, canned, sizeof(canned));
+	e80211_mock_inject_out_of_buffers(m, 1);
+
+	memset(&a, 0, sizeof(a));
+	a.bus = bus;
+	a.req = req;
+	a.req_len = sizeof(req);
+	a.timeout_ms = 3000;
+	a.resp_cap = sizeof(a.resp);
+	init_completion(&a.done);
+	tid = kthread_run(req_thread_fn, &a, "e80211_oob");
+	MOCK_EXPECT(!IS_ERR(tid), "kthread spawn");
+	/* A's request is out (seq 5); the mock answers OUT_OF_BUFFERS
+	 * synchronously and A backs off before resending. */
+	MOCK_EXPECT(wait_tx_count(m, 2, 1000), "request sent");
+	/* A concurrent data sender takes the next seq slot inside A's
+	 * backoff window. */
+	rc = e80211_bus_send(bus, E80211_WIFI_DATA, data, sizeof(data));
+	MOCK_EXPECT(rc == 0, "concurrent data send rc=%d", rc);
+
+	MOCK_EXPECT(wait_for_completion_timeout(&a.done,
+				msecs_to_jiffies(3000)) != 0, "request done");
+	if (!IS_ERR(tid))
+		kthread_stop(tid);
+	MOCK_EXPECT(a.rc == -EBUSY, "clobbered request rc=%d (want -EBUSY)",
+		    a.rc);
+
+	/* Convergence: after A's best-effort resync a fresh request
+	 * succeeds, reusing the device's real expected seq. */
+	rc = e80211_bus_request(bus, E80211_WIFI_MGMT, req, sizeof(req),
+				resp, &resp_len, 1000, NULL, NULL);
+	MOCK_EXPECT(rc == 0, "post-clobber request rc=%d", rc);
+	if (e80211_mock_tx_get(m, e80211_mock_tx_count(m) - 1, frame,
+			       sizeof(frame)) >= 0) {
+		e80211_header_decode(frame, &hdr);
+		MOCK_EXPECT(hdr.seq == MOCK_PI_NEXT_SEQ,
+			    "post-resync seq %u (want %u)", hdr.seq,
+			    MOCK_PI_NEXT_SEQ);
+	}
+
+	e80211_bus_destroy(bus);
+	e80211_mock_destroy(m);
+}
+
+/* A repeated INCORRECT_SEQUENCE after the resync must fail fast (-EIO),
+ * not burn the full request timeout with no recovery. */
+static void selftest_seq_error_fail_fast(void)
+{
+	struct e80211_mock *m;
+	struct e80211_bus *bus = selftest_open(&m);
+	static const u8 req[2] = { 0x08, 0x00 };
+	static const u8 canned[2] = { 0x08, 0x01 };
+	u8 resp[64];
+	size_t resp_len = sizeof(resp);
+	s64 t0, elapsed_ns;
+	int rc;
+
+	if (!bus)
+		return;
+	e80211_mock_set_response(m, canned, sizeof(canned));
+	e80211_mock_inject_incorrect_seq_n(m, 2);
+	t0 = ktime_get_ns();
+	rc = e80211_bus_request(bus, E80211_WIFI_MGMT, req, sizeof(req),
+				resp, &resp_len, 5000, NULL, NULL);
+	elapsed_ns = ktime_get_ns() - t0;
+	MOCK_EXPECT(rc == -EIO, "fail-fast rc=%d (want -EIO)", rc);
+	MOCK_EXPECT(elapsed_ns < 2000000000LL, "fail-fast took %lld ms",
+		    (long long)div_s64(elapsed_ns, NSEC_PER_MSEC));
+	/* PI(open) + request + PI(resync) + request(resend) +
+	 * PI(fail-fast best-effort resync). */
+	MOCK_EXPECT(e80211_mock_tx_count(m) == 5, "tx count %zu",
+		    e80211_mock_tx_count(m));
+	e80211_bus_destroy(bus);
+	e80211_mock_destroy(m);
+}
+
 int e80211_mock_selftest(void)
 {
 	int before = selftest_fails;
@@ -503,6 +743,9 @@ int e80211_mock_selftest(void)
 	selftest_incorrect_seq_resync();
 	selftest_notification_and_ack();
 	selftest_seq_wrap();
+	selftest_request_serialization();
+	selftest_out_of_buffers_clobber();
+	selftest_seq_error_fail_fast();
 
 	if (selftest_fails == before)
 		pr_info("e80211: self-tests PASS\n");

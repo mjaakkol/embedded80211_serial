@@ -32,6 +32,8 @@ static int stats_show(struct seq_file *s, void *v)
 	seq_printf(s, "req_ok %u\n", atomic_read(&st->req_ok));
 	seq_printf(s, "req_timeout %u\n", atomic_read(&st->req_timeout));
 	seq_printf(s, "req_ebusy %u\n", atomic_read(&st->req_ebusy));
+	seq_printf(s, "req_clobber %u\n", atomic_read(&st->req_clobber));
+	seq_printf(s, "req_seq_err %u\n", atomic_read(&st->req_seq_err));
 	seq_printf(s, "link_events %u\n", atomic_read(&st->link_events));
 	return 0;
 }

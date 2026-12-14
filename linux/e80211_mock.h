@@ -35,6 +35,15 @@ void e80211_mock_set_response(struct e80211_mock *m, const u8 *payload,
 void e80211_mock_inject_out_of_buffers(struct e80211_mock *m, int n);
 /* Inject one INCORRECT_SEQUENCE error ACK on the next request. */
 void e80211_mock_inject_incorrect_seq(struct e80211_mock *m);
+/* Inject `n` INCORRECT_SEQUENCE error ACKs before the next success response. */
+void e80211_mock_inject_incorrect_seq_n(struct e80211_mock *m, int n);
+/* Defer mode: hold canned responses so a test can deliver them on demand
+ * (PI queries are still answered inline — the engine re-syncs through
+ * them). */
+void e80211_mock_set_defer(struct e80211_mock *m, bool defer);
+/* Deliver the canned response for the most recent captured data request
+ * (defer mode). */
+void e80211_mock_deliver_response(struct e80211_mock *m);
 /* Deliver an unsolicited device->host frame (notification / ACK-path test).
  * Returns the sink->rx_frame result. */
 int e80211_mock_deliver(struct e80211_mock *m, int type, int no_ack,

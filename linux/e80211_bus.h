@@ -60,8 +60,13 @@ int e80211_bus_send(struct e80211_bus *bus, int type, const u8 *payload,
 		    size_t len);
 
 /* Request/response roundtrip with bounded retry/resync (mirrors bus_request).
+ * Single-flight: concurrent callers serialize on the request slot (the wire
+ * carries no request ID); an interrupted wait returns -EINTR.
  * `resp`/`resp_len` receive the matching device->host payload. Returns 0,
- * -ETIMEDOUT, -EBUSY (out-of-buffers retries exhausted) or -EINVAL. */
+ * -ETIMEDOUT, -EBUSY (out-of-buffers retries exhausted, or the seq slot was
+ * taken by a concurrent sender while the device held the frame unconsumed),
+ * -EIO (the device still rejects the seq/length after the resync) or
+ * -EINVAL. */
 int e80211_bus_request(struct e80211_bus *bus, int type, const u8 *req,
 		       size_t req_len, u8 *resp, size_t *resp_len,
 		       u32 timeout_ms, e80211_response_filter_t matches,

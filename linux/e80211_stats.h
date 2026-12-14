@@ -29,6 +29,8 @@ struct e80211_stats {
 	atomic_t	req_ok;
 	atomic_t	req_timeout;
 	atomic_t	req_ebusy;	/* OUT_OF_BUFFERS retry budget exhausted */
+	atomic_t	req_clobber;	/* OUT_OF_BUFFERS: slot stolen during backoff */
+	atomic_t	req_seq_err;	/* seq/length error persisting after resync */
 	/* Link transitions (up and down). */
 	atomic_t	link_events;
 	/* Most recent link state snapshot (diagnostics only). */

@@ -16,11 +16,19 @@
  *    INCORRECT_SEQUENCE / OUT_OF_BUFFERS / LENGTH_TOO_LONG.
  *  - The host ACKs device->host data frames (zero-length, echoing the
  *    received seq) unless their no_ack bit is set.
- *  - bus_request: INCORRECT_SEQUENCE / LENGTH_TOO_LONG -> one resync
- *    (re-handshake) + retry; OUT_OF_BUFFERS -> the device did not consume the
- *    seq, so roll tx_seq back and resend the same seq, <=5 retries @20ms,
- *    then -EBUSY. Non-matching same-type frames are dispatched to the port
- *    as notifications while the request keeps waiting.
+ *  - bus_request: single-flight — the wire carries no request ID, so one
+ *    requester owns the request slot at a time (req_lock; a concurrent
+ *    caller waits interruptibly instead of clobbering the slot).
+ *    INCORRECT_SEQUENCE / LENGTH_TOO_LONG -> one resync (re-handshake) +
+ *    retry; if the device still rejects after the resync, fail fast
+ *    (-EIO) instead of waiting out the timeout, with a best-effort resync
+ *    so the caller's retry starts aligned. OUT_OF_BUFFERS -> the device
+ *    did not consume the seq, so resend the same seq after a short backoff
+ *    (<=5 retries @20ms, then -EBUSY). The resend runs under tx_lock and
+ *    only while no other sender advanced tx_seq past this request's
+ *    allocation; if the slot was taken meanwhile the device's expected seq
+ *    is uncertain, so fail -EBUSY (+ best-effort resync) rather than resend
+ *    onto a stolen slot.
  *  - The host does NOT sequence-check device->host frames (the device owns
  *    host->device sequencing; the device->host stream is read in order).
  *
@@ -71,6 +79,11 @@ struct e80211_bus {
 
 	struct mutex tx_lock;	/* serialises TX: seq alloc + build + send */
 	struct mutex lock;	/* guards RX handoff + request state */
+	struct mutex req_lock;	/* single-flight: one bus_request at a time —
+				 * the wire carries no request ID, so the
+				 * request slot below must not be shared by
+				 * concurrent requesters.
+				 */
 
 	/* Request/response handoff. */
 	bool	request_pending;
@@ -370,6 +383,7 @@ struct e80211_bus *e80211_bus_create(struct e80211_transport *t)
 
 	mutex_init(&bus->tx_lock);
 	mutex_init(&bus->lock);
+	mutex_init(&bus->req_lock);
 	init_waitqueue_head(&bus->rx_wq);
 
 	bus->sink.rx_frame = bus_rx_frame;
@@ -387,6 +401,7 @@ void e80211_bus_destroy(struct e80211_bus *bus)
 	kfree(bus->tx_buf);
 	mutex_destroy(&bus->tx_lock);
 	mutex_destroy(&bus->lock);
+	mutex_destroy(&bus->req_lock);
 	kfree(bus);
 }
 
@@ -510,6 +525,10 @@ int e80211_bus_request(struct e80211_bus *bus, int type, const u8 *req,
 		.length	= (u16)req_len,
 	};
 	u8 local[E80211_BUS_MGMT_MAX];
+	u8 my_seq;		/* seq this request last went out with: an
+				 * OUT_OF_BUFFERS resend must reuse exactly
+				 * this slot, never a rolled-back shared
+				 * counter. */
 	bool resynced = false;
 	int buf_retries = 0;
 	int rc;
@@ -521,8 +540,18 @@ int e80211_bus_request(struct e80211_bus *bus, int type, const u8 *req,
 	if (e80211_validate_tx((u8)type, (u16)req_len) != 0)
 		return -EINVAL;
 
-	/* Outer: resend after a resync (at most once) and after each
-	 * OUT_OF_BUFFERS drop (bounded by buf_retries). */
+	/* Single-flight: the wire carries no request ID, so the request
+	 * slot must not be shared. A concurrent caller waits
+	 * (interruptibly) instead of clobbering the first requester's
+	 * slot — the first requester's response would be misrouted to
+	 * this caller (or dropped as a notification). */
+	rc = mutex_lock_interruptible(&bus->req_lock);
+	if (rc)
+		return rc;
+
+	/* Outer: (re)send the request, then wait for the response.
+	 * OUT_OF_BUFFERS resends happen inline in the inner loop (same
+	 * seq, under tx_lock); the resync path re-allocates here. */
 	for (;;) {
 		struct e80211_header last;
 		size_t last_len;
@@ -543,14 +572,11 @@ int e80211_bus_request(struct e80211_bus *bus, int type, const u8 *req,
 		hdr.type = (u8)type;
 		hdr.seq = bus->tx_seq;
 		bus->tx_seq = e80211_seq_next(bus->tx_seq);
+		my_seq = hdr.seq;
 		rc = bus_send_raw_locked(bus, &hdr, req, req_len);
 		mutex_unlock(&bus->tx_lock);
-		if (rc) {
-			mutex_lock(&bus->lock);
-			bus->request_pending = false;
-			mutex_unlock(&bus->lock);
-			return rc;
-		}
+		if (rc)
+			goto out;
 
 		/* Inner: consume frames until the matching response, a
 		 * terminal error, or timeout. */
@@ -596,25 +622,60 @@ int e80211_bus_request(struct e80211_bus *bus, int type, const u8 *req,
 					atomic_inc(&e80211_stats.resyncs);
 					break;	/* resend */
 				}
+				if (last.error == E80211_INCORRECT_SEQUENCE ||
+				    last.error == E80211_LENGTH_TOO_LONG) {
+					/* Still rejected after the resync:
+					 * the seq views keep diverging (or
+					 * the frame is genuinely
+					 * unacceptable). Waiting out the
+					 * full timeout would stall the
+					 * caller with no recovery — fail
+					 * fast, and re-sync best-effort so
+					 * the caller's retry starts from
+					 * an aligned counter. */
+					atomic_inc(&e80211_stats.req_seq_err);
+					(void)bus_sync(bus);
+					rc = -EIO;
+					goto out;
+				}
 				if (last.error == E80211_OUT_OF_BUFFERS) {
 					/* Device dropped the frame; it did not
-					 * consume the seq — roll back and
-					 * resend the same seq. */
+					 * consume the seq — resend the same
+					 * seq after a short backoff. The
+					 * resend must not race another
+					 * sender's slot allocation: if
+					 * tx_seq advanced past this
+					 * request's allocation meanwhile
+					 * (e.g. a data frame from the TX
+					 * worker), the device's expected
+					 * seq is no longer ours and a
+					 * resend could collide — fail so
+					 * the caller retries with a fresh
+					 * seq; the best-effort resync
+					 * realigns the shared counter. */
 					if (buf_retries >= E80211_BUS_BUF_RETRIES) {
 						atomic_inc(&e80211_stats.req_ebusy);
 						rc = -EBUSY;
 						goto out;
 					}
+					msleep(E80211_BUS_BUF_BACKOFF_MS);
+					mutex_lock(&bus->tx_lock);
+					if (bus->tx_seq != e80211_seq_next(my_seq)) {
+						mutex_unlock(&bus->tx_lock);
+						atomic_inc(&e80211_stats.req_clobber);
+						(void)bus_sync(bus);
+						rc = -EBUSY;
+						goto out;
+					}
+					hdr.seq = my_seq;
+					rc = bus_send_raw_locked(bus, &hdr, req,
+								req_len);
+					mutex_unlock(&bus->tx_lock);
+					if (rc)
+						goto out;
 					buf_retries++;
 					atomic_inc(&e80211_stats.tx_retries);
-					mutex_lock(&bus->tx_lock);
-					bus->tx_seq = e80211_seq_prev(bus->tx_seq);
-					mutex_unlock(&bus->tx_lock);
-					mutex_lock(&bus->lock);
-					bus->request_pending = false;
-					mutex_unlock(&bus->lock);
-					msleep(E80211_BUS_BUF_BACKOFF_MS);
-					break;	/* resend same seq */
+					continue;	/* await the resend */
 				}
 				/* Success ACK: the response follows. */
 				continue;
@@ -673,6 +734,7 @@ out:
 	mutex_lock(&bus->lock);
 	bus->request_pending = false;
 	mutex_unlock(&bus->lock);
+	mutex_unlock(&bus->req_lock);
 	return rc;
 }
 
