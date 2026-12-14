@@ -565,8 +565,8 @@ int e80211_req_connect(u8 *buf, size_t cap, size_t *out_len,
 	int rc;
 
 	/* WifiConnectRequest{iface_index=1, ssid=2, security_type=3,
-	 * psk=4, sae_password=6, bssid=9, mfp=12}; optional fields omitted
-	 * when empty. */
+	 * psk=4, sae_password=6, bssid=9, timeout_ms=11, mfp=12}; optional
+	 * fields omitted when empty. */
 	pb_winit(&sub, subbuf, sizeof(subbuf));
 	rc = pb_wfield_u32(&sub, 1, p->iface_index);
 	if (rc)
@@ -590,6 +590,11 @@ int e80211_req_connect(u8 *buf, size_t cap, size_t *out_len,
 	}
 	if (p->bssid_len) {
 		rc = pb_wfield_len(&sub, 9, p->bssid, p->bssid_len);
+		if (rc)
+			return rc;
+	}
+	if (p->timeout_ms) {
+		rc = pb_wfield_u32(&sub, 11, p->timeout_ms);
 		if (rc)
 			return rc;
 	}
@@ -1070,6 +1075,11 @@ int e80211_decode_iface_status(const u8 *data, size_t len,
 					if (pb_rvarint(&s, &vv))
 						return -1;
 					out->channel = (u32)vv;
+					break;
+				case 15:		/* band */
+					if (pb_rvarint(&s, &vv))
+						return -1;
+					out->band = (u32)vv;
 					break;
 				case 8:		/* rssi (int32) */
 					if (pb_rvarint(&s, &vv))

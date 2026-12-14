@@ -356,6 +356,36 @@ static void test_req_connect_sae(void)
 	CHECK_BUF(buf, want, sizeof(want), "== WPA3-SAE connect bytes");
 }
 
+static void test_req_connect_timeout(void)
+{
+	u8 buf[128];
+	size_t len;
+	struct e80211_connect_params p;
+	/* WifiConnectRequest{iface_index=1, ssid="lab",
+	 * security_type=NONE(1), timeout_ms=30000} -- field 11 varint;
+	 * 30000 -> B0 EA 01. The firmware connect watchdog is only armed
+	 * when this field is present (0 is omitted = wait forever). */
+	static const u8 want[] = {
+		0x08, 0x02,				/* request_id = CONNECT */
+		0x12, 0x0D,				/* connect_req (f2), len 13 */
+		0x08, 0x01,				/*  iface_index = 1 */
+		0x12, 0x03, 'l', 'a', 'b',		/*  ssid = "lab" */
+		0x18, 0x01,				/*  security_type = NONE */
+		0x58, 0xB0, 0xEA, 0x01,		/*  timeout_ms = 30000 */
+	};
+
+	memset(&p, 0, sizeof(p));
+	p.iface_index = 1;
+	p.ssid = (const u8 *)"lab";
+	p.ssid_len = 3;
+	p.security_type = E80211_SEC_NONE;
+	p.timeout_ms = 30000;
+
+	CHECK_EQ(e80211_req_connect(buf, sizeof(buf), &len, &p), 0, "enc");
+	CHECK_EQ(len, sizeof(want), "len 17");
+	CHECK_BUF(buf, want, sizeof(want), "== connect with timeout bytes");
+}
+
 static void test_req_disconnect(void)
 {
 	u8 buf[16];
@@ -669,12 +699,14 @@ static void test_roundtrip_iface_status(void)
 	struct e80211_iface_status st;
 
 	/* WifiInterfaceStatus{state=CONNECTED(7), bssid, channel=6,
-	 * rssi=-50}; rssi is int32 -> sign-extended 64-bit varint. */
+	 * rssi=-50, band=5GHz(2)}; rssi is int32 -> sign-extended 64-bit
+	 * varint. */
 	pb_winit(&sw, st_buf, sizeof(st_buf));
 	pb_wfield_varint(&sw, 1, 7);
 	pb_wfield_len(&sw, 4, bssid, sizeof(bssid));
 	pb_wfield_u32(&sw, 5, 6);
 	pb_wfield_varint(&sw, 8, 0xFFFFFFFFFFFFFFCEull);
+	pb_wfield_u32(&sw, 15, 2);
 
 	/* GetInterfaceStatusResponse{status=1} inside
 	 * WifiMgmtResponse{request_id=12, get_iface_status_resp=6}. */
@@ -696,6 +728,7 @@ static void test_roundtrip_iface_status(void)
 	CHECK_BUF(st.bssid, bssid, sizeof(bssid), "bssid bytes");
 	CHECK_EQ(st.channel, 6, "channel 6");
 	CHECK_EQ(st.rssi, -50, "rssi -50");
+	CHECK_EQ(st.band, 2, "band 5GHz");
 
 	/* A status without bssid leaves bssid_present clear. */
 	pb_winit(&sw, st_buf, sizeof(st_buf));
@@ -721,6 +754,7 @@ int main(void)
 	test_roundtrip_scan_done();
 	test_req_connect();
 	test_req_connect_sae();
+	test_req_connect_timeout();
 	test_req_disconnect();
 	test_roundtrip_connect_result();
 	test_roundtrip_disconnect_result();

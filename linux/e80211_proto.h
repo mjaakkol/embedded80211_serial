@@ -204,7 +204,9 @@ int e80211_decode_scan_done(const u8 *data, size_t len,
 /* Parameters for e80211_req_connect. Optional fields are omitted from the
  * wire when their length is 0; open networks set security_type to
  * E80211_SEC_NONE and leave psk NULL. WPA3-SAE carries sae_password (a
- * passphrase, never a PMK) and mfp instead of psk. */
+ * passphrase, never a PMK) and mfp instead of psk. timeout_ms bounds the
+ * firmware-side connect watchdog; 0 omits it and leaves the firmware
+ * supplicant waiting forever on a non-completing connect. */
 struct e80211_connect_params {
 	u32		iface_index;
 	const u8	*ssid;
@@ -217,6 +219,7 @@ struct e80211_connect_params {
 	u32		mfp;		/* WifiMfpOptions; 0 = omit */
 	const u8	*bssid;		/* optional directed connect */
 	size_t		bssid_len;
+	u32		timeout_ms;	/* connect watchdog bound; 0 = omit */
 };
 
 /* Decoded ConnectResultEvent (WifiEvent.connect_result_event = field 3).
@@ -295,6 +298,7 @@ struct e80211_iface_status {
 	int	bssid_present;
 	u8	bssid[6];
 	u32	channel;
+	u32	band;		/* WifiBand (1 = 2.4 GHz, 2 = 5 GHz) */
 	int	rssi_present;
 	s32	rssi;
 };

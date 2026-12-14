@@ -28,6 +28,18 @@
 
 #define E80211_SCAN_TIMEOUT_MS	20000U
 
+/* Firmware-side connect bound: WifiConnectRequest.timeout_ms. Leaving it
+ * 0 makes the firmware supplicant poll a non-completing connect forever
+ * (no ConnectResultEvent ever, and every host retry then dies on the
+ * connect_pending guard below); the Zephyr reference host bounds it the
+ * same way (host_wifi.c). 30 s covers the connect-time scan plus the SAE
+ * exchange and 4-way on real hardware. */
+#define E80211_CONNECT_TIMEOUT_MS	30000U
+/* Driver-side backstop for a lost ConnectResultEvent (dropped
+ * notification, firmware hang): must exceed the firmware watchdog plus
+ * event delivery, or a slow-but-alive connect gets failed twice. */
+#define E80211_CONNECT_WATCHDOG_MS	45000U
+
 #define E80211_N_CH_2G		14
 #define E80211_N_CH_5G		24
 
@@ -108,9 +120,14 @@ struct e80211_cfg80211 {
 	struct delayed_work	scan_timeout;
 	/* Connect state (guarded by lock). */
 	bool			connect_pending;
+	bool			connect_secured;	/* secured connect: 4-way offloaded */
 	u8			connect_bssid[6];
+	u8			connect_ssid[E80211_SCAN_SSID_MAX];
+	size_t			connect_ssid_len;
+	u32			connect_sec;	/* E80211_SEC_* of the pending connect */
 	s32			connect_status;	/* latest ConnectResultEvent status */
 	struct work_struct	connect_worker;	/* BSSID readback + completion */
+	struct delayed_work	connect_timeout;	/* lost-result backstop */
 	bool			link_connected;	/* success connect_result reported */
 	/* Regulatory readback (M4 settings, ADR 0005 D12). regd is the
 	 * driver-owned original handed to wiphy_apply_custom_regulatory
@@ -166,6 +183,79 @@ static u32 e80211_scan_freq(u32 band, u32 channel)
 	}
 }
 
+/* Fabricate the SSID + RSN element pair and capability word for a BSS
+ * entry from a security summary. The firmware carries no raw beacon IEs,
+ * so the RSN element is synthesized: without it wpa_supplicant sees the
+ * BSS as open and a secured network never matches (the join stalls in
+ * SCANNING), and cfg80211 cannot resolve a secured BSS in its
+ * connect-result lookup. Cipher detail is assumed CCMP (ADR 0014); PSK
+ * uses the PSK AKM, SAE (including the connect-side SAE_AUTO) the SAE
+ * AKM with MFP capable. Returns the element-pair length; *caps gets
+ * ESS, plus PRIVACY when secured. ie must hold at least
+ * 2 + E80211_SCAN_SSID_MAX + 22 bytes.
+ */
+static size_t e80211_bss_ies(u32 security, const u8 *ssid, size_t ssid_len,
+			     u8 *ie, size_t ie_cap, u16 *caps)
+{
+	size_t ielen = 0;
+	u16 c = (u16) BIT(0);	/* ESS */
+
+	/* Prefix a SSID element (tag 0) so the BSS entry is identifiable;
+	 * the firmware supplies the SSID. */
+	if (ssid && ssid_len <= E80211_SCAN_SSID_MAX &&
+	    2 + ssid_len <= ie_cap) {
+		ie[0] = 0;	/* WLAN_EID_SSID */
+		ie[1] = (u8) ssid_len;
+		memcpy(&ie[2], ssid, ssid_len);
+		ielen = 2 + ssid_len;
+	}
+	if (security == E80211_SEC_PSK) {
+		static const u8 rsn[] = {
+			48, 20,			/* WLAN_EID_RSN, len */
+			0x01, 0x00,			/* version 1 */
+			0x00, 0x0F, 0xAC, 0x04,	/* group: CCMP */
+			0x01, 0x00,			/* one pairwise */
+			0x00, 0x0F, 0xAC, 0x04,	/* pairwise: CCMP */
+			0x01, 0x00,			/* one AKM */
+			0x00, 0x0F, 0xAC, 0x02,	/* AKM: PSK */
+			0x00, 0x00,			/* MFP not capable */
+		};
+
+		if (ielen + sizeof(rsn) <= ie_cap) {
+			memcpy(&ie[ielen], rsn, sizeof(rsn));
+			ielen += sizeof(rsn);
+		}
+		/* A hostapd-style secured BSS also sets the privacy
+		 * capability bit; wpa_supplicant's selection skips a
+		 * secured network on an "open" BSS ("skip - privacy
+		 * mismatch"). */
+		c |= WLAN_CAPABILITY_PRIVACY;
+	} else if (security == E80211_SEC_SAE ||
+		   security == E80211_SEC_SAE_AUTO) {
+		/* WPA3-SAE, including transitional WPA2/WPA3 BSSes the
+		 * firmware classifies as SAE: same CCMP assumption, the
+		 * SAE AKM (00-50-f2:0:8) and MFP capable. */
+		static const u8 rsn_sae[] = {
+			48, 20,			/* WLAN_EID_RSN, len */
+			0x01, 0x00,			/* version 1 */
+			0x00, 0x0F, 0xAC, 0x04,	/* group: CCMP */
+			0x01, 0x00,			/* one pairwise */
+			0x00, 0x0F, 0xAC, 0x04,	/* pairwise: CCMP */
+			0x01, 0x00,			/* one AKM */
+			0x00, 0x0F, 0xAC, 0x08,	/* AKM: SAE */
+			0x80, 0x00,			/* caps: MFPC */
+		};
+
+		if (ielen + sizeof(rsn_sae) <= ie_cap) {
+			memcpy(&ie[ielen], rsn_sae, sizeof(rsn_sae));
+			ielen += sizeof(rsn_sae);
+		}
+		c |= WLAN_CAPABILITY_PRIVACY;
+	}
+	*caps = c;
+	return ielen;
+}
+
 /* ---- Scan completion (exactly-once) ---- */
 
 static void e80211_scan_complete(struct e80211_cfg80211 *cfg, bool aborted,
@@ -195,72 +285,17 @@ static void e80211_scan_complete(struct e80211_cfg80211 *cfg, bool aborted,
 			u32 freq = e80211_scan_freq(r->band, r->channel);
 			struct ieee80211_channel *chan;
 			u8 ie[2 + E80211_SCAN_SSID_MAX + 22];
-			size_t ielen = 0;
-			u16 caps = (u16) BIT(0);	/* ESS */
+			size_t ielen;
+			u16 caps;
 
 			if (!freq || r->bssid_len != 6)
 				continue;
 			chan = ieee80211_get_channel(cfg->wiphy, freq);
 			if (!chan)
 				continue;	/* channel not in our tables */
-			/* Prefix a SSID element (tag 0) so the BSS entry is
-			 * identifiable; the firmware supplies the SSID. */
-			if (r->ssid_len <= E80211_SCAN_SSID_MAX) {
-				ie[0] = 0;	/* WLAN_EID_SSID */
-				ie[1] = r->ssid_len;
-				memcpy(&ie[2], r->ssid, r->ssid_len);
-				ielen = 2 + r->ssid_len;
-			}
-			/* Fabricate a minimal RSN element from the firmware's
-			 * security summary: without it wpa_supplicant sees the
-			 * BSS as open and a WPA2-PSK network never matches
-			 * (join stalls in SCANNING). The scan results carry no
-			 * raw beacon IEs, so cipher detail is assumed
-			 * CCMP/PSK -- documented limitation (ADR 0014);
-			 * PSK-SHA256/SAE stay unmatched until beacon-IE
-			 * support exists. */
-			if (r->security == E80211_SEC_PSK) {
-				static const u8 rsn[] = {
-					48, 20,			/* WLAN_EID_RSN, len */
-					0x01, 0x00,			/* version 1 */
-					0x00, 0x0F, 0xAC, 0x04,	/* group: CCMP */
-					0x01, 0x00,			/* one pairwise */
-					0x00, 0x0F, 0xAC, 0x04,	/* pairwise: CCMP */
-					0x01, 0x00,			/* one AKM */
-					0x00, 0x0F, 0xAC, 0x02,	/* AKM: PSK */
-					0x00, 0x00,			/* MFP not capable */
-				};
-
-				memcpy(&ie[ielen], rsn, sizeof(rsn));
-				ielen += sizeof(rsn);
-				/* A hostapd-style secured BSS also sets the
-				 * privacy capability bit; wpa_supplicant's
-				 * selection skips a secured network on an
-				 * "open" BSS ("skip - privacy mismatch"). */
-				caps |= WLAN_CAPABILITY_PRIVACY;
-			} else if (r->security == E80211_SEC_SAE) {
-				/* WPA3-SAE, including transitional WPA2/WPA3
-				 * BSSes the firmware classifies as SAE: same
-				 * CCMP assumption, the SAE AKM
-				 * (00-50-f2:0:8) and MFP capable. Without
-				 * this element wpa_supplicant sees the BSS
-				 * as open and a WPA3 network never matches
-				 * (the join stalls in SCANNING). */
-				static const u8 rsn_sae[] = {
-					48, 20,			/* WLAN_EID_RSN, len */
-					0x01, 0x00,			/* version 1 */
-					0x00, 0x0F, 0xAC, 0x04,	/* group: CCMP */
-					0x01, 0x00,			/* one pairwise */
-					0x00, 0x0F, 0xAC, 0x04,	/* pairwise: CCMP */
-					0x01, 0x00,			/* one AKM */
-					0x00, 0x0F, 0xAC, 0x08,	/* AKM: SAE */
-					0x80, 0x00,			/* caps: MFPC */
-				};
-
-				memcpy(&ie[ielen], rsn_sae, sizeof(rsn_sae));
-				ielen += sizeof(rsn_sae);
-				caps |= WLAN_CAPABILITY_PRIVACY;
-			}
+			ielen = e80211_bss_ies(r->security, r->ssid,
+					       r->ssid_len, ie,
+					       sizeof(ie), &caps);
 			/* Capability bit 0 (ESS): userspace skips a scan BSS
 			 * without it ("not ESS"); report infrastructure.
 			 */
@@ -282,59 +317,164 @@ static void e80211_scan_timeout_fn(struct work_struct *work)
 	e80211_scan_complete(cfg, true, NULL);
 }
 
+/* Connect backstop (E80211_CONNECT_WATCHDOG_MS): the firmware owns the
+ * real bound (WifiConnectRequest.timeout_ms); this fires only when the
+ * ConnectResultEvent never arrives at all, so connect_pending cannot
+ * wedge the interface until module reload. Completes through the same
+ * worker path as a real event: status -ETIMEDOUT -> wstatus 1 (fail).
+ * A late real event after this is dropped by the worker's pending check
+ * (exactly-once completion, same as the scan path). */
+static void e80211_connect_timeout_fn(struct work_struct *work)
+{
+	struct e80211_cfg80211 *cfg = container_of(work,
+				struct e80211_cfg80211, connect_timeout.work);
+	bool fire;
+
+	mutex_lock(&cfg->lock);
+	fire = cfg->connect_pending;
+	if (fire) {
+		cfg->connect_status = -ETIMEDOUT;
+		pr_warn("e80211: connect watchdog: no result event in %u ms; failing connect\n",
+			E80211_CONNECT_WATCHDOG_MS);
+	}
+	mutex_unlock(&cfg->lock);
+	if (fire)
+		schedule_work(&cfg->connect_worker);
+}
+
 /* Defined below with the other response filters. */
 static int e80211_req_id_filter(const u8 *payload, size_t len, void *user);
 
+/* Read back the BSS the firmware actually joined and re-inform cfg80211 of
+ * it. The firmware re-scans at connect time and may select a different BSS
+ * than the host requested; GET_IFACE_STATUS reports the one it joined.
+ * Re-informing it (fresh timestamp, ESS capability, exact BSSID + SSID)
+ * keeps it resolvable after the scan cache expires. The query blocks on the
+ * firmware's wpa_supplicant, which is busy finishing the connect, so this
+ * must stay off the path that reports the connect result. */
+static void e80211_readback_reinform_joined_bss(struct e80211_cfg80211 *cfg,
+						u8 *bssid, u32 sec,
+						const u8 *ssid, size_t ssid_len)
+{
+	struct e80211_iface_status st = {0};
+	struct e80211_wifi_response wr;
+	u8 req[16], resp[192];
+	size_t req_len, resp_len;
+	int rc;
+
+	resp_len = sizeof(resp);
+	rc = e80211_req_get_iface_status(req, sizeof(req), &req_len,
+					 cfg->peer_ifindex);
+	if (rc == 0)
+		rc = e80211_bus_request(cfg->bus, E80211_WIFI_MGMT,
+					req, req_len, resp, &resp_len,
+					2000, e80211_req_id_filter,
+					(void *)(uintptr_t)
+					E80211_REQ_GET_IFACE_STATUS);
+	if (rc != 0 ||
+	    e80211_decode_wifi_response(resp, resp_len, &wr) != 0 ||
+	    !wr.iface_status_payload ||
+	    e80211_decode_iface_status(wr.iface_status_payload,
+				       wr.iface_status_payload_len,
+				       &st) != 0 ||
+	    !st.bssid_present) {
+		pr_warn("e80211: iface-status BSSID readback failed; completing with the request BSSID\n");
+		return;
+	}
+	memcpy(bssid, st.bssid, 6);
+
+	/* The lookup ignores the channel (it passes NULL), so the channel
+	 * only affects entry accuracy: resolve it from the readback,
+	 * treating a value >= 1000 as a frequency and falling back to the
+	 * other band if the band field is unusable. */
+	{
+		u32 freq = e80211_scan_freq(st.band, st.channel);
+		struct ieee80211_channel *chan;
+		struct cfg80211_bss *probe;
+		u8 ie[2 + E80211_SCAN_SSID_MAX + 22];
+		size_t ielen;
+		u16 caps;
+
+		if (!freq && st.channel >= 1000)
+			freq = st.channel;	/* already a frequency */
+		if (!freq) {
+			freq = e80211_scan_freq(1, st.channel);
+			if (!freq)
+				freq = e80211_scan_freq(2, st.channel);
+		}
+		chan = freq ? ieee80211_get_channel(cfg->wiphy, freq) : NULL;
+		if (!chan) {
+			pr_warn("e80211: joined-BSS channel unresolved (ch=%u band=%u)\n",
+				st.channel, st.band);
+		} else {
+			ielen = e80211_bss_ies(sec, ssid, ssid_len, ie,
+					       sizeof(ie), &caps);
+			/* cfg80211_inform_bss returns NULL on failure,
+			 * never ERR_PTR.
+			 */
+			probe = cfg80211_inform_bss(cfg->wiphy, chan,
+					CFG80211_BSS_FTYPE_UNKNOWN, bssid, 0,
+					caps, 0, ie, ielen,
+					st.rssi_present ? st.rssi : 0,
+					GFP_KERNEL);
+			if (IS_ERR_OR_NULL(probe))
+				pr_warn("e80211: joined-BSS inform_bss failed (%px)\n",
+					probe);
+			pr_info("e80211: re-informed joined BSS %pM ch=%u band=%u freq=%u\n",
+				bssid, st.channel, st.band, freq);
+		}
+	}
+}
+
 /* Complete a pending connect. ConnectResultEvent.status is a Zephyr errno;
  * cfg80211 wants a WLAN status code (0 = success, else unspecified failure).
- * The event carries no BSSID, so on success the associated BSSID is read
- * back with GET_IFACE_STATUS before cfg80211_connect_result: a zero or
- * wrong BSSID makes cfg80211 miss the scan-cached BSS and bail out with
- * WARN_ON(bss_not_found), leaving wdev->connected false even though the
- * firmware associated. This runs in a worker because the query's response
- * is delivered by the same bus RX worker that dispatched the event. */
+ * The event carries no BSSID. The host already scanned the target network,
+ * so the requested BSSID resolves in cfg80211's scan cache; reporting the
+ * result immediately keeps cfg80211_connect_result inside the host
+ * supplicant's auth timeout (the firmware re-scans and can take ~10 s to
+ * associate). The BSS the firmware actually joined is read back and
+ * re-informed afterwards, so the slow readback never delays the result. A
+ * request carrying no BSSID has nothing to look up, so it reads back first.
+ * This runs in a worker because the query's response is delivered by the
+ * same bus RX worker that dispatched the event. */
 static void e80211_connect_worker(struct work_struct *work)
 {
 	struct e80211_cfg80211 *cfg = container_of(work,
 				struct e80211_cfg80211, connect_worker);
-	struct e80211_iface_status st;
-	struct e80211_wifi_response wr;
-	u8 req[16], resp[192], bssid[6];
-	size_t req_len, resp_len;
+	u8 bssid[6], ssid[E80211_SCAN_SSID_MAX];
+	size_t ssid_len;
 	u16 wstatus;
+	u32 sec;
 	bool pending;
-	int rc;
+	bool secured;
+	bool zero_bssid;
 
 	mutex_lock(&cfg->lock);
 	pending = cfg->connect_pending;
 	wstatus = cfg->connect_status ? 1 : 0;
+	secured = cfg->connect_secured;
+	sec = cfg->connect_sec;
+	ssid_len = cfg->connect_ssid_len;
+	memcpy(ssid, cfg->connect_ssid, ssid_len);
 	memcpy(bssid, cfg->connect_bssid, 6);
 	cfg->connect_pending = false;
 	mutex_unlock(&cfg->lock);
 	if (!pending)
 		return;
 
-	if (wstatus == 0) {
-		resp_len = sizeof(resp);
-		rc = e80211_req_get_iface_status(req, sizeof(req), &req_len,
-						cfg->peer_ifindex);
-		if (rc == 0)
-			rc = e80211_bus_request(cfg->bus, E80211_WIFI_MGMT,
-						req, req_len, resp, &resp_len,
-						2000, e80211_req_id_filter,
-						(void *)(uintptr_t)
-						E80211_REQ_GET_IFACE_STATUS);
-		if (rc == 0 &&
-		    e80211_decode_wifi_response(resp, resp_len, &wr) == 0 &&
-		    wr.iface_status_payload &&
-		    e80211_decode_iface_status(wr.iface_status_payload,
-					       wr.iface_status_payload_len,
-					       &st) == 0 &&
-		    st.bssid_present)
-			memcpy(bssid, st.bssid, 6);
-		else
-			pr_warn("e80211: iface-status BSSID readback failed; completing with the request BSSID\n");
-	}
+	/* Drop the backstop: it belongs to the connect just completed, and
+	 * firing it later would fail whatever connect is pending by then. */
+	cancel_delayed_work_sync(&cfg->connect_timeout);
+
+	/* A request with no BSSID gives the deferred lookup nothing to
+	 * match, so read the joined BSS back before reporting the result.
+	 * With a requested BSSID the result goes out immediately (the host's
+	 * scan cache holds it) and the readback is deferred to after the
+	 * authorization below. */
+	zero_bssid = is_zero_ether_addr(bssid);
+	if (wstatus == 0 && zero_bssid)
+		e80211_readback_reinform_joined_bss(cfg, bssid, sec, ssid,
+						    ssid_len);
 
 	if (wstatus == 0) {
 		mutex_lock(&cfg->lock);
@@ -344,8 +484,30 @@ static void e80211_connect_worker(struct work_struct *work)
 	pr_info("e80211: connect result: wstatus=%u\n", wstatus);
 	cfg80211_connect_result(cfg->ndev, bssid, NULL, 0, NULL, 0, wstatus,
 				GFP_KERNEL);
-	if (wstatus == 0)
-		netif_carrier_on(cfg->ndev);
+	if (wstatus != 0)
+		return;
+	netif_carrier_on(cfg->ndev);
+	/* Secured connects run the 4-way handshake in firmware (SAE or PSK
+	 * offload). wpa_supplicant >= 2.11 (commit 416386060, "Mark
+	 * authorization completed on driver indication during 4-way HS
+	 * offload") waits for NL80211_CMD_PORT_AUTHORIZED before reporting
+	 * COMPLETED; without it the connect stalls in ASSOCIATED and the
+	 * auth timeout tears it down. Report it after connect_result so
+	 * EVENT_ASSOC precedes EVENT_PORT_AUTHORIZED -- the ordering
+	 * brcmfmac uses for its offloaded profiles. Open connects complete
+	 * from EVENT_ASSOC alone and need no such report.
+	 */
+	if (secured)
+		cfg80211_port_authorized(cfg->ndev, bssid, NULL, 0, GFP_KERNEL);
+
+	/* Read back + re-inform the BSS the firmware actually joined. Done
+	 * after the result and authorization so the readback -- which blocks
+	 * on the firmware's wpa_supplicant while it finishes the connect --
+	 * cannot delay them. Skipped when the pre-result readback already
+	 * ran (no requested BSSID). */
+	if (!zero_bssid)
+		e80211_readback_reinform_joined_bss(cfg, bssid, sec, ssid,
+						    ssid_len);
 }
 
 /* WIFI_MGMT port handler: async WifiEvent notifications (scan_done). */
@@ -542,6 +704,11 @@ static int e80211_cfg80211_connect(struct wiphy *wiphy,
 	p.iface_index = cfg->peer_ifindex;
 	p.ssid = sme->ssid;
 	p.ssid_len = sme->ssid_len;
+	/* Bound the firmware-side connect watchdog (see
+	 * E80211_CONNECT_TIMEOUT_MS): without it a connect that never
+	 * completes leaves the firmware supplicant polling forever and no
+	 * ConnectResultEvent ever reaches us. */
+	p.timeout_ms = E80211_CONNECT_TIMEOUT_MS;
 	if (sme->privacy) {
 		if (sme->crypto.sae_pwd && sme->crypto.sae_pwd_len) {
 			/* WPA3-SAE: crypto.sae_pwd is the passphrase the
@@ -580,10 +747,16 @@ static int e80211_cfg80211_connect(struct wiphy *wiphy,
 	} else {
 		p.security_type = E80211_SEC_NONE;
 	}
-	if (sme->bssid) {
-		p.bssid = sme->bssid;
-		p.bssid_len = 6;
-	}
+	/* Deliberately do NOT forward sme->bssid. The firmware runs its own
+	 * wpa_supplicant that re-scans at connect time and selects the best
+	 * BSS for the SSID. The host's BSSID comes from its (possibly cached)
+	 * scan and need not match the firmware's fresh one; pinning it
+	 * (WifiConnectRequest.bssid -> supp_api "set_network bssid" ->
+	 * bssid_set) makes the firmware reject every BSS with "BSSID
+	 * mismatch" -> "No suitable network found" (status AP_NOT_FOUND).
+	 * Leaving field 9 out decodes to all-zeros, which the stack treats as
+	 * "any BSSID" (wifi_mgmt_proxy.c). The BSS actually joined is read
+	 * back via GET_IFACE_STATUS in the connect worker. */
 
 	mutex_lock(&cfg->lock);
 	if (cfg->connect_pending) {
@@ -591,11 +764,26 @@ static int e80211_cfg80211_connect(struct wiphy *wiphy,
 		return -EBUSY;
 	}
 	cfg->connect_pending = true;
+	cfg->connect_secured = sme->privacy;
+	cfg->connect_sec = p.security_type;
+	/* Remember the target SSID + security for the joined-BSS
+	 * re-inform in the connect worker (see e80211_connect_worker). */
+	if (sme->ssid_len <= E80211_SCAN_SSID_MAX) {
+		memcpy(cfg->connect_ssid, sme->ssid, sme->ssid_len);
+		cfg->connect_ssid_len = sme->ssid_len;
+	} else {
+		cfg->connect_ssid_len = 0;
+	}
 	if (sme->bssid)
 		memcpy(cfg->connect_bssid, sme->bssid, 6);
 	else
 		memset(cfg->connect_bssid, 0, sizeof(cfg->connect_bssid));
 	mutex_unlock(&cfg->lock);
+	/* Backstop against a lost ConnectResultEvent; the worker cancels it
+	 * on completion, the error path below cancels it on failure. */
+	cancel_delayed_work(&cfg->connect_timeout);
+	schedule_delayed_work(&cfg->connect_timeout,
+			      msecs_to_jiffies(E80211_CONNECT_WATCHDOG_MS));
 
 	if (e80211_req_connect(req, sizeof(req), &req_len, &p) != 0) {
 		rc = -EIO;
@@ -638,6 +826,7 @@ static int e80211_cfg80211_connect(struct wiphy *wiphy,
 err:
 	memzero_explicit(req, sizeof(req));
 	memzero_explicit(pmk_hex, sizeof(pmk_hex));
+	cancel_delayed_work_sync(&cfg->connect_timeout);
 	mutex_lock(&cfg->lock);
 	cfg->connect_pending = false;
 	mutex_unlock(&cfg->lock);
@@ -1049,6 +1238,7 @@ struct e80211_cfg80211 *e80211_cfg80211_register(struct e80211_bus *bus,
 	skb_queue_head_init(&cfg->tx_queue);
 	INIT_WORK(&cfg->tx_worker, e80211_tx_worker);
 	INIT_WORK(&cfg->connect_worker, e80211_connect_worker);
+	INIT_DELAYED_WORK(&cfg->connect_timeout, e80211_connect_timeout_fn);
 
 	wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION);
 	/* 4-way handshake offload for WPA2-PSK (ADR 0014 option A): lets the
@@ -1170,6 +1360,7 @@ void e80211_cfg80211_unregister(struct e80211_cfg80211 *cfg)
 
 	cancel_delayed_work_sync(&cfg->scan_timeout);
 	e80211_scan_complete(cfg, true, NULL);
+	cancel_delayed_work_sync(&cfg->connect_timeout);
 	cancel_work_sync(&cfg->tx_worker);
 	cancel_work_sync(&cfg->connect_worker);
 	skb_queue_purge(&cfg->tx_queue);
