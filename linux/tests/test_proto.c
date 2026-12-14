@@ -356,6 +356,46 @@ static void test_req_connect_sae(void)
 	CHECK_BUF(buf, want, sizeof(want), "== WPA3-SAE connect bytes");
 }
 
+static void test_req_connect_scan_hint(void)
+{
+	u8 buf[128];
+	size_t len;
+	struct e80211_connect_params p;
+	/* WifiConnectRequest{iface_index=1, ssid="lab",
+	 * security_type=SAE_AUTO(14), sae_password="secret", channel=6,
+	 * mfp=REQUIRED, band=WIFI_BAND_2_4_GHZ(1)} -- the connect scan
+	 * hint bounds the firmware's connect-time scan to one channel:
+	 * channel is field 8 (varint), band field 13 (varint). Both are
+	 * omitted when zero, so hint-less requests stay byte-identical
+	 * (covered by the tests above). */
+	static const u8 want[] = {
+		0x08, 0x02,				/* request_id = CONNECT */
+		0x12, 0x17,				/* connect_req (f2), len 23 */
+		0x08, 0x01,				/*  iface_index = 1 */
+		0x12, 0x03, 'l', 'a', 'b',		/*  ssid = "lab" */
+		0x18, 0x0E,				/*  security_type = SAE_AUTO */
+		0x32, 0x06, 's', 'e', 'c', 'r', 'e', 't',	/*  sae_password */
+		0x40, 0x06,				/*  channel = 6 */
+		0x60, 0x01,				/*  mfp = REQUIRED */
+		0x68, 0x01,				/*  band = 2.4 GHz */
+	};
+
+	memset(&p, 0, sizeof(p));
+	p.iface_index = 1;
+	p.ssid = (const u8 *)"lab";
+	p.ssid_len = 3;
+	p.security_type = E80211_SEC_SAE_AUTO;
+	p.sae_password = (const u8 *)"secret";
+	p.sae_password_len = 6;
+	p.channel = 6;
+	p.mfp = E80211_MFP_REQUIRED;
+	p.band = 1;
+
+	CHECK_EQ(e80211_req_connect(buf, sizeof(buf), &len, &p), 0, "enc");
+	CHECK_EQ(len, sizeof(want), "len 27");
+	CHECK_BUF(buf, want, sizeof(want), "== SAE connect with scan hint");
+}
+
 static void test_req_connect_timeout(void)
 {
 	u8 buf[128];
@@ -754,6 +794,7 @@ int main(void)
 	test_roundtrip_scan_done();
 	test_req_connect();
 	test_req_connect_sae();
+	test_req_connect_scan_hint();
 	test_req_connect_timeout();
 	test_req_disconnect();
 	test_roundtrip_connect_result();

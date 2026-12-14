@@ -220,6 +220,15 @@ struct e80211_connect_params {
 	const u8	*bssid;		/* optional directed connect */
 	size_t		bssid_len;
 	u32		timeout_ms;	/* connect watchdog bound; 0 = omit */
+	/* Scan hint: bound the firmware's connect-time scan to the channel
+	 * (and band) of the BSS the host supplicant selected, so the
+	 * firmware does not have to re-scan every channel before it can
+	 * associate (WifiConnectRequest.channel=8 / band=13; 0 = omit =
+	 * scan all channels, the pre-hint behaviour). Sourced from the
+	 * driver's latest-scan BSSID -> channel cache on an exact BSSID
+	 * match; the BSSID itself is never pinned (see .connect). */
+	u32		channel;	/* WifiChannelConst; 0 = omit (ANY) */
+	u32		band;		/* WifiBand; 0 = omit (ANY) */
 };
 
 /* Decoded ConnectResultEvent (WifiEvent.connect_result_event = field 3).

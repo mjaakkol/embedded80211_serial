@@ -26,6 +26,16 @@ succeeds, one that lands over it is deauthenticated mid-flight. This is
 firmware/vendor behaviour; it cannot be fixed in project code without patching
 the firmware, the kernel, or `wpa_supplicant` (all out of scope).
 
+> **Update (2026-12-14):** a project-code fix is now in place and verified —
+> the host sends a channel+band scan *hint* (pre-existing proto fields 8/13)
+> that restricts the firmware's connect-time scan to the selected BSS's
+> channel (measured 0.109 s vs a full-band sweep). See
+> [Resolution](#resolution-2026-12-14-channelband-scan-hint) and
+> [ADR 0018](../decisions/0018-2026-12-14-wifi-connect-scan-hint.md). The
+> residual variance is firmware-internal SAE/assoc/4-way timing; the 10 s
+> straddle is reduced but not provably eliminated (worst observed margin
+> 0.5 s).
+
 ## Symptoms
 
 | Symptom | Observation |
@@ -84,14 +94,63 @@ Clock-aligned from kernel `dmesg` (`.connect` → `connect response` →
   `rmmod` after a crashed connect leaves stale cfg80211 scan state that fails
   every scan `-16 EBUSY`).
 
+## Resolution (2026-12-14): channel+band scan hint
+
+**What was done.** The Linux host caches the firmware-reported
+(BSSID → band, channel) of every completed scan and, on `.connect`, fills the
+already-defined `WifiConnectRequest.channel` (field 8) and `.band` (field 13)
+from the cache when the supplicant's selected BSS is known. The firmware's
+supp_api turns these into a `scan_freq` network parameter, so the connect-time
+scan is restricted to the selected BSS's channel instead of a full-band sweep.
+The BSSID (field 9) remains deliberately omitted — the hint keeps
+"any BSSID on this channel" semantics, which multi-BSS networks (the test
+network has 3+ BSSes across ch 1/11) require. Cache miss or unknown BSSID → fields
+omitted → byte-identical to pre-hint behavior. ADR 0018 records the decision;
+implementation: `linux/e80211_cfg80211.c` (scan cache + `.connect` lookup),
+`linux/e80211_proto.{h,c}` (field encoding), `linux/tests/test_proto.c`
+(`test_req_connect_scan_hint`).
+
+**Measured** (nRF54LM20 DK + a WPA3-SAE home network, 2026-12-14, firmware DBG logs via
+RTT ring; firmware log clock verified 1:1 with kernel within a session):
+
+| Quantity | Pre-hint | Post-hint |
+|----------|----------|-----------|
+| Firmware connect scan | full-band sweep (not directly measured) | **0.109 s**, single BSS (`last_scan_res_used=1/32`, BSSID unpinned) |
+| Firmware `sme-connect` radio work | — | 4.8–5.8 s (SAE ≈ 1.3 s, assoc-response wait up to ≈ 1.6 s, 4-way ≈ 1.9 s incl. one M1 retransmit — RF/BSS-dependent) |
+| Host ACK→result gap | 9.65 s, 10.70 s (one straddled 10 s) | **6.8 / 7.8 / 9.5 / 9.5 s** (all under 10 s) |
+| End-to-end | flaky join | `COMPLETED` + DHCP lease + ping 0 % loss for minutes |
+
+**Residual risk.** The gap still approaches the hardcoded 10 s `ap_scan=1`
+auth timeout on RF-unlucky runs (worst observed margin 0.5 s). The remaining
+variance is firmware-internal SAE/assoc/4-way timing — vendor territory. The
+hint removes the scan component; it does not bound the total.
+
+**New finding — post-disconnect degradation.** Any connect *after* a
+disconnect cycle (roam, supplicant restart, auth-timeout retry) can stack:
+the first post-boot connect is clean, later ones get ACKed without a result
+or no ACK at all, and the firmware's connect work stalls after `scan_freq`.
+Diagnosed with firmware RTT-ring evidence: host-side bus seq-rollback/resync
+weaknesses (`linux/e80211_bus.c`), firmware-side serial/proxy buffer-state
+leaks (`embedded80211/zephyr/device/serial/serial.c` reject paths never reset
+the proxy's `message_length`), and an nrf_wifi stall (vendor). Tracked in
+`.scratch/link-reliability/issues/01-postconnect-wire-degradation.md`.
+Workaround: board reset — the first connect after boot is always clean.
+
 ## Implication for throughput A/B
 
-Infrastructure WPA3-SAE is **not a viable medium for throughput A/B** on this
-stack: the connect is firmware-latency-bound and unstable, so a stable data
-path cannot be guaranteed for a measurement run. Throughput A/B of the
-device-side changes uses the **softAP / open-AP rig** instead (see
-[`docs/wifi_performance_results.md`](../wifi_performance_results.md)), where
-the association is local, instant, and repeatable.
+Infrastructure WPA3-SAE was **not a viable medium for throughput A/B** on this
+stack (as of 2026-12-13): the connect was firmware-latency-bound and unstable,
+so a stable data path could not be guaranteed for a measurement run.
+Throughput A/B of the device-side changes therefore used the **softAP /
+open-AP rig** (see [`docs/wifi_performance_results.md`](../wifi_performance_results.md)),
+where the association is local, instant, and repeatable.
+
+> **Update (2026-12-14):** with the scan hint (ADR 0018), a WPA3-SAE join +
+> DHCP + data path was verified end-to-end (ping 0 % loss over minutes).
+> WPA3-SAE is viable again for *short* A/B runs, with two caveats: the join
+> margin against the 10 s auth timeout is thin on RF-unlucky runs, and any
+> mid-run disconnect/roam can trigger the post-disconnect degradation (see
+> Resolution above) — prefer fresh-boot joins for measurement runs.
 
 A secondary reason the WPA3 A/B was abandoned: the device-side thread-priority
 change under test predates the WPA3-SAE credential work, so no image exists
@@ -109,8 +168,10 @@ available, and the softAP rig had already shown the change to be within noise.
 - **Forward the BSSID again (skip the firmware scan):** removed deliberately by
   the BSSID-pin fix; re-adding it reintroduces the connect failures that fix
   addressed.
-- **Reduce firmware scan latency:** vendor-internal (NCS / nrf_wifi); not
-  project code.
+- ~~**Reduce firmware scan latency:**~~ vendor-internal scan mechanics remain
+  out of reach, but the connect scan's *scope* is now host-controlled via the
+  pre-existing `WifiConnectRequest.channel`/`.band` fields (ADR 0018,
+  Resolution above): verified 0.109 s on-device. No vendor patch needed.
 
 The board reboot seen after a successful connect (trial 1) is a separate,
 non-deterministic firmware event (trial 2 did not reboot) and is likewise

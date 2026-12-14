@@ -106,6 +106,16 @@ struct e80211_vif {
 	struct e80211_cfg80211	*cfg;
 };
 
+/* Latest-scan BSSID -> (channel, band) map entry: the firmware's own
+ * channel/band numbers for a BSS, echoed back on connect as a scan hint
+ * (WifiConnectRequest.channel/band) so the firmware can bound its
+ * connect-time scan to one channel instead of re-scanning everything. */
+struct e80211_chan_entry {
+	u8	bssid[6];
+	u32	channel;	/* WifiChannelConst as reported by firmware */
+	u32	band;	/* WifiBand as reported by firmware */
+};
+
 /* wiphy private area: the driver context + scan state. */
 struct e80211_cfg80211 {
 	struct e80211_bus	*bus;
@@ -118,6 +128,10 @@ struct e80211_cfg80211 {
 	bool			scan_pending;
 	bool			scan_done_called;
 	struct delayed_work	scan_timeout;
+	/* Latest completed scan's BSS locations, replaced wholesale on
+	 * every scan; consulted by .connect for the scan hint. */
+	struct e80211_chan_entry	scan_chan[E80211_SCAN_MAX];
+	u8			scan_chan_n;
 	/* Connect state (guarded by lock). */
 	bool			connect_pending;
 	bool			connect_secured;	/* secured connect: 4-way offloaded */
@@ -305,6 +319,28 @@ static void e80211_scan_complete(struct e80211_cfg80211 *cfg, bool aborted,
 					GFP_KERNEL)))
 				pr_warn_ratelimited("e80211: inform_bss failed\n");
 		}
+
+		/* Refresh the connect scan-hint cache with this scan's BSS
+		 * locations. Raw firmware values, stored for every result
+		 * with a valid BSSID (whether or not the BSS itself was
+		 * informed above); .connect only uses an entry on an exact
+		 * BSSID match, so partial/filtered scans stay safe. */
+		mutex_lock(&cfg->lock);
+		cfg->scan_chan_n = 0;
+		for (i = 0; i < sd->n_results; i++) {
+			const struct e80211_scan_result *r = &sd->results[i];
+			struct e80211_chan_entry *e;
+
+			if (r->bssid_len != 6)
+				continue;
+			if (cfg->scan_chan_n >= E80211_SCAN_MAX)
+				break;
+			e = &cfg->scan_chan[cfg->scan_chan_n++];
+			memcpy(e->bssid, r->bssid, 6);
+			e->channel = r->channel;
+			e->band = r->band;
+		}
+		mutex_unlock(&cfg->lock);
 	}
 	cfg80211_scan_done(req, &info);
 }
@@ -693,6 +729,7 @@ static int e80211_cfg80211_connect(struct wiphy *wiphy,
 	u8 req[256], resp[64];
 	char pmk_hex[65];
 	size_t req_len, resp_len;
+	bool hint = false;
 	int rc;
 
 	(void)dev;
@@ -756,7 +793,14 @@ static int e80211_cfg80211_connect(struct wiphy *wiphy,
 	 * mismatch" -> "No suitable network found" (status AP_NOT_FOUND).
 	 * Leaving field 9 out decodes to all-zeros, which the stack treats as
 	 * "any BSSID" (wifi_mgmt_proxy.c). The BSS actually joined is read
-	 * back via GET_IFACE_STATUS in the connect worker. */
+	 * back via GET_IFACE_STATUS in the connect worker.
+	 *
+	 * The scan hint (WifiConnectRequest.channel/band, filled from the
+	 * latest-scan cache below) is the sanctioned way to cut the
+	 * firmware's connect latency: it bounds the firmware's re-scan to
+	 * the selected BSS's channel while keeping the "any BSSID on that
+	 * channel" selection semantics that made joins reliable on
+	 * multi-BSS networks. */
 
 	mutex_lock(&cfg->lock);
 	if (cfg->connect_pending) {
@@ -778,7 +822,34 @@ static int e80211_cfg80211_connect(struct wiphy *wiphy,
 		memcpy(cfg->connect_bssid, sme->bssid, 6);
 	else
 		memset(cfg->connect_bssid, 0, sizeof(cfg->connect_bssid));
+	/* Scan hint: bound the firmware's connect-time scan to the channel
+	 * (and band) of the BSS the host supplicant selected. Without it
+	 * the firmware re-scans every channel before it can associate
+	 * (~10 s), which straddles the host supplicant's hardcoded 10 s
+	 * ap_scan=1 authentication timeout and makes connects flaky (see
+	 * docs/troubleshooting/nrf70-wpa3-infra-connect-latency.md).
+	 * Exact-BSSID match against the latest scan only; a miss leaves
+	 * channel=ANY (the pre-hint behaviour). The BSSID itself is never
+	 * pinned -- see the comment above. */
+	if (sme->bssid) {
+		int ci;
+
+		for (ci = 0; ci < cfg->scan_chan_n; ci++) {
+			const struct e80211_chan_entry *e =
+				&cfg->scan_chan[ci];
+
+			if (!memcmp(e->bssid, sme->bssid, 6)) {
+				p.channel = e->channel;
+				p.band = e->band;
+				hint = true;
+				break;
+			}
+		}
+	}
 	mutex_unlock(&cfg->lock);
+	if (hint)
+		pr_info("e80211: connect: scan hint ch=%u band=%u (cached BSS)\n",
+			p.channel, p.band);
 	/* Backstop against a lost ConnectResultEvent; the worker cancels it
 	 * on completion, the error path below cancels it on failure. */
 	cancel_delayed_work(&cfg->connect_timeout);
