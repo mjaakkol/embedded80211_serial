@@ -41,7 +41,7 @@
 
 /* --- Data path --- */
 
-/* Wi-Fi data: radio RX -> AF_PACKET socket -> host forwarding thread. */
+/* Wi-Fi data: radio RX -> L2 tap -> host forwarding thread. */
 #define WIFI_DATA_THREAD_PRIORITY K_PRIO_PREEMPT(7)
 
 /* Serial bus RX: transport ingress for every traffic type. */
