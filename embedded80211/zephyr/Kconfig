@@ -7,12 +7,6 @@
 
 menu "Embedded 802.11 serial link protocol"
 
-config NRF70_QSPI_ENCRYPTION_KEY
-	string "16 bytes QSPI encryption key, only for testing purposes"
-	depends on BOARD_NRF7002DK_NRF5340_CPUAPP
-	help
-	  Specify the QSPI encryption key
-
 config STA_SAMPLE_START_WIFI_THREAD_STACK_SIZE
 	int "Stack size for Wi-Fi start thread"
 	default 4096
