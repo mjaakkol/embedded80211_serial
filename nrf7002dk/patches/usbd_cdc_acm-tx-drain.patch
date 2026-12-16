@@ -1,0 +1,16 @@
+diff --git a/subsys/usb/device_next/class/usbd_cdc_acm.c b/subsys/usb/device_next/class/usbd_cdc_acm.c
+index 933396a597e..b7d4d58baa0 100644
+--- a/subsys/usb/device_next/class/usbd_cdc_acm.c
++++ b/subsys/usb/device_next/class/usbd_cdc_acm.c
+@@ -791,6 +791,11 @@ static int cdc_acm_fifo_fill(const struct device *dev,
+ 	k_spin_unlock(&data->lock, key);
+ 	if (done) {
+ 		data->tx_fifo.altered = true;
++		/* embedded80211: schedule the TX drain work item; without
++		 * this, data written from work context is never enqueued
++		 * to the bulk IN endpoint (nrf7002dk/README.md).
++		 */
++		cdc_acm_work_schedule(&data->tx_fifo_work, K_NO_WAIT);
+ 	}
+ 
+ 	LOG_INF("UART dev %p, len %d, remaining space %u",

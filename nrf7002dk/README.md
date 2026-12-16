@@ -10,7 +10,8 @@ USB completion that triggered the response) is never enqueued to the bulk IN
 endpoint and sits in the TX ring forever. The device then appears to boot and
 enumerate but never answers the serial link protocol.
 
-Patch applied to the installed SDK (2026-12-03):
+Patch applied to the installed SDK (2026-12-03); saved as
+`nrf7002dk/patches/usbd_cdc_acm-tx-drain.patch`:
 
 - File: `zephyr/subsys/usb/device_next/class/usbd_cdc_acm.c` (Zephyr submodule
   of the NCS west workspace, e.g. `/home/mikko/ncs/v3.4.3/zephyr/...`)
@@ -19,7 +20,11 @@ Patch applied to the installed SDK (2026-12-03):
   scheduling `cdc_acm_poll_out()` already performs.
 
 After any SDK upgrade/`west update`, re-apply this patch or the scan
-link will go silent again. Verify with:
+link will go silent again. Apply with:
+
+    git -C <ncs>/v3.4.3/zephyr apply /path/to/nrf7002dk/patches/usbd_cdc_acm-tx-drain.patch
+
+Verify with:
 
     git -C <ncs>/v3.4.3/zephyr diff subsys/usb/device_next/class/usbd_cdc_acm.c
 
