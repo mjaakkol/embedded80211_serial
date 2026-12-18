@@ -31,49 +31,31 @@ static volatile uint32_t dbg_last_rx_seq;
 static volatile uint32_t dbg_last_hdr_seq;
 
 
-/* Bounded wait for TX FIFO space. A healthy host drains the CDC ACM ring at
- * ~128 KB/s (128 B per USB bulk transfer, 1 ms work schedule), so a full
- * 4100 B frame needs well under 100 ms. The bound guards against a
- * disconnected host, where the ring never drains.
- *
- * The bound must exceed the worst-case time for a connected host to drain a
- * full frame backlog. The host bridge (tunnel) drains slower than the nRF7002
- * Wi-Fi RX rate, so after association the data backlog can keep the ring full
- * for well over 500 ms. A 500 ms bound truncated frames mid-payload, leaving
- * a partial frame on the wire that desyncs the host's length-based RX parser
- * and wedges all subsequent mgmt (Wi-Fi + BT) traffic. 5000 ms keeps the host
- * in sync for a connected peer while still bounding a dead-host stall.
- */
-#define SERIAL_TX_TIMEOUT_MS 5000
-
 /**
- * @brief Writes a block of data to the specified UART device, applying
- *        backpressure while the TX FIFO is full.
+ * @brief Writes a block of data to the specified UART device.
  *
- * The CDC ACM backend's ring (see app.overlay cdc_serial_uart
- * tx-fifo-size) is drained by the USB work queue as the host reads the
- * endpoint; a full ring used to make the old uart_poll_out loop discard
- * bytes silently, truncating large frames. Now the caller waits until the
- * FIFO accepts every byte (bounded by SERIAL_TX_TIMEOUT_MS).
+ * Backpressure lives in the CDC-ACM backend's poll_out: with
+ * hw-flow-control set in the board overlay it blocks (k_msleep retry —
+ * yields the CPU) until the TX ring accepts every byte. Without flow
+ * control it silently discards on a full ring, truncating frames — the
+ * historical truncation incident desynced the host's length-based RX
+ * parser and wedged all subsequent traffic (see nrf7002dk/app.overlay).
+ * The property must stay set on every board. A disconnected host stalls
+ * the writer indefinitely; recovery is re-enumeration (issue-04).
+ *
+ * The CDC-ACM UART driver's fifo_fill requires USB workqueue context
+ * (check_wq_ctx), which our threads do not have; poll_out has no such
+ * restriction.
  *
  * @param dev Pointer to the UART device structure.
  * @param data Pointer to the data buffer to send.
  * @param len Number of bytes to send from the data buffer.
- * @return 0 on success, -ENOSPC if the FIFO stayed full for
- *         SERIAL_TX_TIMEOUT_MS, or a driver error.
  */
-/*
- * Write `size` bytes to the UART device using uart_poll_out().
- * The CDC-ACM UART driver's fifo_fill requires USB workqueue context
- * (check_wq_ctx), which our threads do not have.  poll_out has no such
- * restriction; for CDC-ACM it spins internally on a full TX ring.
- */
-static int serial_poll_write(const struct device *dev, const uint8_t *buf, int size)
+static void serial_poll_write(const struct device *dev, const uint8_t *buf, int size)
 {
     for (int i = 0; i < size; i++) {
         uart_poll_out(dev, buf[i]);
     }
-    return size;
 }
 
 int serial_data_tx(const struct device *dev, const uint8_t *data, size_t len)
@@ -82,43 +64,11 @@ int serial_data_tx(const struct device *dev, const uint8_t *data, size_t len)
     // This also means that USB and serial UART are mutually exclusive, but
     // that's OK as it is not expected that anyone would use USB and UART at
     // the same time.
-    size_t written = 0;
-    int64_t start = k_uptime_get();
     struct dp_region_cookie dp_cookie;
 
     dp_region_begin(&dp_cookie);
     k_mutex_lock(&serial_tx_mutex, K_FOREVER);
-    while (written < len) {
-        int n = serial_poll_write(dev, data + written, (int)(len - written));
-
-        if (n < 0) {
-            k_mutex_unlock(&serial_tx_mutex);
-            dp_region_end(DP_R_LTX_WRITE, &dp_cookie);
-            return n;
-        }
-
-        if (n > 0) {
-            written += (size_t)n;
-            continue;
-        }
-
-        /* TX FIFO full. A real UART drains in ~10 us per byte. The CDC ACM
-         * backend drains only as fast as the host reads the USB endpoint,
-         * so apply backpressure instead of silently dropping bytes: the
-         * old uart_poll_out loop discarded whatever did not fit in the
-         * ring (see app.overlay cdc_serial_uart tx-fifo-size).
-         */
-        if (k_uptime_get() - start > SERIAL_TX_TIMEOUT_MS) {
-            k_mutex_unlock(&serial_tx_mutex);
-            LOG_ERR("%u of %u TX bytes unsent (TX FIFO full for %d ms); "
-                    "frame is truncated",
-                    (unsigned int)written, (unsigned int)len,
-                    SERIAL_TX_TIMEOUT_MS);
-            dp_region_end(DP_R_LTX_WRITE, &dp_cookie);
-            return -ENOSPC;
-        }
-        k_busy_wait(10);
-    }
+    serial_poll_write(dev, data, (int)len);
     k_mutex_unlock(&serial_tx_mutex);
 
     dp_count_bytes(DP_B_LTX, len);

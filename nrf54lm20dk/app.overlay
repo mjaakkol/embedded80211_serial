@@ -20,6 +20,13 @@
         label = "CDC_ACM_0";
         tx-fifo-size = <4096>;
         rx-fifo-size = <4096>;
+        /* The cdc_acm poll_out path silently discards bytes when the TX
+         * ring is full unless flow control is enabled; with hw-flow-control
+         * the writer blocks (k_msleep retry, yields the CPU) instead, so a
+         * slow host IN drain applies backpressure rather than corrupting
+         * the frame stream (which desyncs the host parser and wedges the
+         * link). Same rationale as nrf7002dk/app.overlay. */
+        hw-flow-control;
     };
 };
 

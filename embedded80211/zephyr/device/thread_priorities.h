@@ -23,12 +23,12 @@
  * Two threads deliberately stay with the data path instead of dropping to
  * the control-plane priority:
  *
- *  - the serial bus RX thread. serial_data_tx() busy-waits with
- *    k_busy_wait() — no yield — while the CDC-ACM TX ring is full, for up
- *    to SERIAL_TX_TIMEOUT_MS. A forwarding thread that strictly outranked
- *    the bus RX thread would starve host commands and ACKs for that whole
- *    window; at equal priority the kernel timeslices them
- *    (CONFIG_TIMESLICE_SIZE).
+ *  - the serial bus RX thread. While the CDC-ACM TX ring is full,
+ *    serial_data_tx() blocks sleeping (k_msleep retry inside the poll_out
+ *    path — hw-flow-control must stay set; without it poll_out silently
+ *    discards on a full ring) instead of burning CPU, and the host
+ *    commands and ACKs this thread parses must not queue behind data
+ *    forwarding.
  *
  *  - the Bluetooth HCI egress thread. It is the controller -> host data
  *    path (events, ACL data, command completions), not a management
@@ -41,7 +41,7 @@
 
 /* --- Data path --- */
 
-/* Wi-Fi data: radio RX -> L2 tap -> host forwarding thread. */
+/* Wi-Fi data: radio RX -> AF_PACKET socket -> host forwarding thread. */
 #define WIFI_DATA_THREAD_PRIORITY K_PRIO_PREEMPT(7)
 
 /* Serial bus RX: transport ingress for every traffic type. */

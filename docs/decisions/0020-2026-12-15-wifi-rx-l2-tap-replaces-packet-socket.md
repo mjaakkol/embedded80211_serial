@@ -1,7 +1,14 @@
 # ADR 0020: Wi-Fi RX host forwarding via L2 receive tap, not AF_PACKET socket
 
 - **Date**: 2026-12-15
-- **Status**: accepted (runtime validation pending hardware; see Consequences)
+- **Status**: accepted 2026-12-15; 2026-12-18 hardware validation FAILED —
+  the tap firmware kills the Wi-Fi datapath under sustained load while the
+  pre-rework build passes the identical battery clean on the same rig.
+  Trigger identified (this rework's app-core change → RPU data-path death).
+  **Reverted 2026-12-18** (user decision: reliability over the 1.6–1.8 Mbps
+  win; the forensic experiments in
+  `.scratch/link-reliability/issues/06-tap-rework-datapath-wedge-verdict.md`
+  may continue on a branch to re-land the design). Rollback path below.
 
 ## Context
 
@@ -164,6 +171,63 @@ before this ADR's code change):
   (4-way handshake proves EAPOL still reaches wpa_supplicant), zperf E2E
   TX+RX, `DP_EV_RXF_*` counter sanity (RECV ≈ SENT + drops), multicast
   filter behavior, and bus-backpressure behavior under load.
+- **Hardware validation (2026-12-16/17, nrf54lm20dk/nrf54lm20a + nRF7002
+  EB II, trace fw, open test AP `E80211-DK-TEST` ch1)**:
+  - **Join + E2E data ✓**: open-AP join (status=0, multiple sessions,
+    including firmware auto-association at boot); downlink RX clean at
+    1.65–1.79 Mbps sustained, up to 3.37 MB single runs, and a 1899-frame /
+    2.80 MB run at full rate; uplink TX 322 Kbps (silent-fw baseline).
+    Zero forwarded-frame drops in every healthy session.
+  - **Counter sanity ✓**: identity `RECV = SENT + Σdrops` held on every
+    read (Δ727=727+0; 1899=1899+0; 33=33+0; 30=30+0); byte counters
+    consistent with forwarded payload (RXF 2.80 MB vs LTX 2.82 MB, delta =
+    ACKs); CRC/SEQ/BUF/BADTYPE/SEND_FAIL all zero.
+  - **Type slots ✓ cross-checked (2026-12-17)**: `dp_type_counts` @
+    `0x2002b748` = `[WIFI_MGMT, WIFI_DATA, NET_IF_MGMT, HCI, THREAD,
+    NET_OFFLOADING, AT_CMD, PROTOCOL_INFO, VSERIAL]` (serial.h enum,
+    `DP_TYPE_SLOTS` = 9 sentinel); single call site `serial.c:503` counts
+    host→radio frames (sequence-OK branch). 2026-12-17 session: MGMT=7,
+    DATA=1170 (~81 B/frame = the host TCP-ACK channel — the host driver
+    sends netdev TX as `E80211_WIFI_DATA`), NETIF=1. (The 2026-12-16
+    note "slot 7 = wifi-data 1893" was a token-count mislabel: slot 1 =
+    WIFI_DATA = 1893.)
+  - **Bus backpressure under load ✓ quantified**: healthy full-RX windows
+    show serial-write duty 44–54 % (`send_us` 2.2–2.7 s per 5 s,
+    `write_max` 5.7–6.4 ms, 1276–1602 writes/window) with zero drops — the
+    ADR 0011 pool-exhaustion mode did not trigger at 1.75 Mbps; the buffer
+    A/B (counts ×2 vs +128 K heap) is the follow-up lever.
+  - **EAPOL/WPA2 path — not exercised**: the test AP is open (no 4-way
+    handshake; `DROP_EAPOL` = 0 throughout). WPA2-join validation remains
+    open until a WPA2 network is used.
+  - **Multicast filter — inconclusive (two attempts)**: (1) 2026-12-16
+    dev-box `ping 224.0.0.1` produced no frames visible to the board (the
+    AP does not appear to flood its own host's multicast back to stations);
+    (2) 2026-12-17 passive watch (avahi-daemon running on the dev box,
+    150 s) — `DROP_MCAST` stayed 0, but the board's radio was in the
+    mode-E half-dead state (zero unicast delivery in the same window), so
+    the probe is inconclusive rather than negative. Re-probe on a healthy
+    radio: passive avahi watch first, third host if needed.
+- **VALIDATION FAILED (2026-12-18)** — verdict superseding the acceptance:
+  a same-rig A/B (`evidence-2026-12-18-pretap-battery-clean.txt`,
+  `issues/06-tap-rework-datapath-wedge-verdict.md`) showed the tap fw kills
+  the Wi-Fi datapath under sustained load (degraded first bulk → L2 silence
+  while associated → occasional fw self-reset; 8–10 of 10 observed long
+  runs dead), while pre-rework f3a3296 passed the FULL battery clean on the
+  same rig ~19 h later (RX 926 Kbps @ 1.05× inflation, TX 332 Kbps, ping
+  30/30, RX15 retry clean, 60 s idle survival, zero USB disconnects). The
+  builds are config-identical (`.config` diff = 4 path-comment lines); the
+  only functional delta is this rework (wifi_data.c). Ring forensics
+  (boot #4) localize the wedge to RPU/companion data-path death — frames
+  stop reaching the L2 tap (recv=0, all drop counters 0) while the app core
+  is provably healthy at the transition (fwd thread 3.6 % send duty, no
+  send fails, no TX-ring overflow logged, no exception, bus + association
+  alive); the mode-A RPU error clusters are the same death with logging.
+  The ✓ items above remain true for healthy windows — the tap fw reached
+  1.62–1.79 Mbps before dying — but acceptance is rescinded pending
+  mechanism resolution (forensic experiment in issues/06). The rollback
+  path below is the conservative option; hardening items (flow control on
+  nrf54lm20dk, serial_data_tx dead backpressure code, bounded tap queue)
+  are tracked in issues/06 regardless of the revert decision.
 - **Rollback**: revert the code change; re-add `CONFIG_NET_SOCKETS_PACKET=y`
   to both `prj.conf` files. The original design is recorded verbatim above.
   ADR 0013's `SO_RCVBUF` bullet is superseded by this ADR (the setting was

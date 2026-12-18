@@ -17,8 +17,8 @@
  *
  * Stages (data flow):
  *
- *   RX (air -> host):  nrf_wifi -> L2 RX tap (wifi_data.c)
- *                       [tap: filter, queue; rx thread: DP_R_RXF_SEND]
+ *   RX (air -> host):  nrf_wifi -> AF_PACKET socket
+ *                       [wifi_data.c rx thread: filter, DP_R_RXF_SEND]
  *                       -> multiplexer -> CDC TX ring -> host
  *   TX (host -> air):  host -> CDC RX ring
  *                       [serial.c rx thread: parse, DP_R_LRX_DISPATCH]
@@ -28,9 +28,8 @@
  * egress and inside DP_R_LTX_ACK for acknowledgements; the region totals
  * overlap by design (each answers a different question).
  *
- * Thread safety: hook writers run only in thread context (Wi-Fi RX tap on
- * the net_tc RX thread, Wi-Fi RX forward thread, serial RX thread,
- * net-mgmt thread). The dump thread snapshots all
+ * Thread safety: hook writers run only in thread context (Wi-Fi RX forward
+ * thread, serial RX thread, net-mgmt thread). The dump thread snapshots all
  * counters under k_sched_lock(), which excludes every thread writer. Do not
  * call the hooks from an ISR that can interrupt another hook mid-update.
  */
@@ -39,7 +38,7 @@
 #define DP_TYPE_SLOTS SERIAL_TYPE_UNKNOWN
 
 enum dp_event {
-	DP_EV_RXF_RECV,        /* L2 frame offered to the RX tap (host-bound candidate) */
+	DP_EV_RXF_RECV,        /* L2 frame received from the AF_PACKET socket */
 	DP_EV_RXF_DROP_EAPOL,  /* filtered: EAPOL (wpa_supplicant needs it locally) */
 	DP_EV_RXF_DROP_MCAST,  /* filtered: multicast */
 	DP_EV_RXF_DROP_BCAST,  /* filtered: broadcast non-ARP/IP */
